@@ -4408,7 +4408,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 //      goutTrans3F16K (HACC_W2 + PP3 + AB128 + GFOLD, supporting C354 BOTH=true AF3_ROWCOL1=1 and BOTH=false)
 //      fused with inline LNH (single-track pair logits) + next block's outgoing 16-bit tin90 (BF16 a16/b16
 //      planes with HALF_G + optional PTRIM16 + LNTR).
-//      Fits inside LayT3's exact 231,528 B SMEM (0 extra bytes): Warp 2 streams PRE (=4 if BOTH else 0) col
+//      Fits inside LayT3's exact 231,552 B SMEM (0 extra bytes): Warp 2 streams PRE (=4 if BOTH else 0) col
 //      Wg/Wout slabs + 24 W1/W2 slabs from p.m1 (getBothRing=28 or getF16Ring(2)=24) + 8 W_tin slabs from
 //      p.mwtin (tin90::packed4iFolded64<true>) = 36 (BOTH) or 32 (!BOTH) slabs/triple (both % NSLOT == 0)
 //      through the existing 4-slot 64 KiB WR_O ring.
@@ -4798,6 +4798,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_
     }
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+    if constexpr (BOTH) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) fenceR4(af2[e]);
+    }
     wgFence();
     {
       const uint64_t dw = desc(su(sWout));
@@ -4809,8 +4813,6 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_
       const int c3 = (int)(w & 3u), c4 = (int)((w + 1u) & 3u);
       const uint64_t d3 = desc(sWu + (uint32_t)c3 * 16384u);
       const uint32_t l3 = (uint32_t)d3, h3 = (uint32_t)(d3 >> 32);
-#pragma unroll
-      for (int e = 0; e < 8; ++e) fenceR4(af2[e]);
       mmaRS128h<0>(accH, af2[0], l3, h3); mmaRS128h<32>(accH, af2[1], l3, h3); mmaRS128h<64>(accH, af2[2], l3, h3); mmaRS128h<96>(accH, af2[3], l3, h3);
       wgCommit();
       barWait(wFull + c4, ((w + 1u) >> 2) & 1u);

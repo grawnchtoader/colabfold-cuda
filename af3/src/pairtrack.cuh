@@ -1524,7 +1524,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
         const bool skipGtTin16 = outgoing && gout90::FUSE_TIN8.done && gout90::FUSE_TIN8.is16 &&
                                  gout90::FUSE_TIN8.L == n && gout90::FUSE_TIN8.Lp == np8 &&
-                                 gout90::FUSE_TIN8.a16 && gout90::FUSE_TIN8.b16 &&
+                                 gout90::FUSE_TIN8.a16 == a16 && gout90::FUSE_TIN8.b16 == b16 &&
                                  !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
         __nv_bfloat16* inA16 = skipGtTin16 ? gout90::FUSE_TIN8.a16 : a16;
         __nv_bfloat16* inB16 = skipGtTin16 ? gout90::FUSE_TIN8.b16 : b16;
@@ -3151,7 +3151,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
             gout90::FUSE_TIN8 = ft;
           }
         }
-      } else if (!fp8TriHopper() && gout90::gtTin16EnvOn(n) &&
+      } else if (!fp8TriHopper() && !fp8Tensor() && gout90::gtTin16EnvOn(n) &&
                  (gout90::FUSE_GIN.done || gout90::ROWCOL.have) && !nextOutPre.empty() &&
                  gout90::FUSE_TRANS.want && gout90::canFuseTin16(n) &&
                  !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
@@ -3166,18 +3166,20 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                  !TIGHT_STACK && !shortPair((size_t)n * n, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS &&
                  lenW(nextOutPre + ".projection") == (size_t)2 * C * C) {
         const int np8 = trianglePlaneSize(n, C);
-        if ((np8 % 16) == 0 && (n + 63) / 64 == (np8 + 63) / 64) {
+        if ((np8 % 16) == 0 && (n + 63) / 64 == (np8 + 63) / 64 && !tc16::halfOk(np8, np8)) {
           const int covWas = COV_BLOCK; if (covWas >= 0) COV_BLOCK = covWas + 1;
           const half* win16 = tin90::packed4iFolded64<true>(
               Wh(nextOutPre + ".projection"), Wh(nextOutPre + ".gate"),
               W(nextOutPre + ".leftNormInputScale"), W(nextOutPre + ".leftNormInputOffset"));
           COV_BLOCK = covWas;
           const size_t cs8 = (size_t)np8 * np8;
-          if (win16 && lever("gt.tin16", 2 * cs8 * C * 2, {"gt.a16", "gt.b16"})) {
-            __nv_bfloat16* gtA16 = scratch<__nv_bfloat16>("gt.a16", cs8 * C);
-            __nv_bfloat16* gtB16 = scratch<__nv_bfloat16>("gt.b16", cs8 * C);
+          if (win16 && lever("gt.tin16", 2 * cs8 * C * 2, {"tri.abf16", "tri.bbf16"})) {
+            // Reuse tri.abf16/tri.bbf16 directly (+0 B peak VRAM vs C355; dead after tri.in until next block's tri.out).
+            __nv_bfloat16* gtA16 = scratch<__nv_bfloat16>("tri.abf16", cs8 * C);
+            __nv_bfloat16* gtB16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
             static LF_TLS std::map<std::pair<const void*, const void*>, std::tuple<uint64_t, int, int>> zeroedGt16;
-            static LF_TLS const bool hookGt16 = (FORGET_HOOKS.push_back([] { zeroedGt16.clear(); }), true);
+            static LF_TLS const bool hookGt16 = (FORGET_HOOKS.push_back([] { zeroedGt16.clear(); }),
+                                                 GEOM_HOOKS.push_back([] { zeroedGt16.clear(); }), true);
             (void)hookGt16;
             const auto gtKey = std::make_pair((const void*)gtA16, (const void*)gtB16);
             const auto gtShape = std::make_tuple((uint64_t)SCRATCH_RELEASES, n, np8);
