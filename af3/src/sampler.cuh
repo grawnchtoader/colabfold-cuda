@@ -970,6 +970,29 @@ inline void sampleFramesAhead(int steps, const std::vector<uint64_t>& seeds) {
   ahead.seeds = seeds; ahead.steps = steps;
   ahead.made = matrixjson::spawn([steps, seeds] { return sampleFrames(steps, seeds); });
 }
+inline std::vector<float> downloadPinned(const float* d, size_t n) {
+  static const bool pinOn = !(getenv("AF3_SAMPLE_PIN_D2H") && !atoi(getenv("AF3_SAMPLE_PIN_D2H")));
+  if (!pinOn || n == 0) return download(d, n);
+  static LF_TLS float* pinBuf = nullptr;
+  static LF_TLS size_t pinCap = 0;
+  static LF_TLS bool pinHooked = false;
+  if (!pinHooked) {
+    FORGET_HOOKS.push_back([] {
+      if (pinBuf) { CK(cudaFreeHost(pinBuf)); pinBuf = nullptr; pinCap = 0; }
+    });
+    pinHooked = true;
+  }
+  if (pinCap < n) {
+    if (pinBuf) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFreeHost(pinBuf)); pinBuf = nullptr; pinCap = 0; }
+    CK(cudaMallocHost(&pinBuf, n * sizeof(float)));
+    pinCap = n;
+  }
+  CK(cudaMemcpyAsync(pinBuf, d, n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  std::vector<float> h(n);
+  CK(cudaStreamSynchronize(STREAM));
+  std::memcpy(h.data(), pinBuf, n * sizeof(float));
+  return h;
+}
 inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
                                  const std::function<const float*(const float*, float, const float*)>& denoiseFn,
                                  double gamma0 = 0.8, double gammaMin = 1.0, double noiseScale = 1.003,
@@ -1610,7 +1633,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         CK(cudaGraphDestroy(outer));
         dfOpt->graph = exec; dfOpt->graphInput = nullptr;
         CK(cudaGraphLaunch(exec, STREAM));
-        std::vector<float> positions = download(dX, all3);
+        std::vector<float> positions = downloadPinned(dX, all3);
         dumpTomaTrace(1, unroll);
         if (headExec) CK(cudaGraphExecDestroy(headExec));
         return positions;
@@ -1658,7 +1681,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           CK(cudaGraphDestroy(outer));
           dfOpt->graph = exec; dfOpt->graphInput = nullptr;
           CK(cudaGraphLaunch(exec, STREAM));
-          std::vector<float> positions = download(dX, all3);
+          std::vector<float> positions = downloadPinned(dX, all3);
           CK(cudaGraphExecDestroy(headExec));
           return positions;
         }
@@ -1672,7 +1695,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         dfOpt->graphInput = nullptr;
         CK(cudaGraphLaunch(dfOpt->graph, STREAM));
         lfmath::DIFF_LATE_1A = false;
-        std::vector<float> positions = download(dX, all3);
+        std::vector<float> positions = downloadPinned(dX, all3);
         // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
         if (headExec) CK(cudaGraphExecDestroy(headExec));
         return positions;
@@ -1700,7 +1723,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         dfOpt->graph = buildJoinedLoop(p0End, p0BodySteps, steps, unroll);
         dfOpt->graphInput = nullptr;
         CK(cudaGraphLaunch(dfOpt->graph, STREAM));
-        std::vector<float> positions = download(dX, all3);
+        std::vector<float> positions = downloadPinned(dX, all3);
         if (p0HeadExec) CK(cudaGraphExecDestroy(p0HeadExec));
         return positions;
       }
@@ -1728,7 +1751,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       lfmath::DIFF_LATE_1A = false;
       dfOpt->graph = p1MainExec ? p1MainExec : p1HeadExec;
       dfOpt->graphInput = nullptr;
-      std::vector<float> positions = download(dX, all3);
+      std::vector<float> positions = downloadPinned(dX, all3);
       if (p0HeadExec) CK(cudaGraphExecDestroy(p0HeadExec));
       if (p0MainExec) CK(cudaGraphExecDestroy(p0MainExec));
       if (p1MainExec && p1HeadExec) CK(cudaGraphExecDestroy(p1HeadExec));
@@ -1884,7 +1907,18 @@ inline std::string cifNameLines(const std::string& path) {
 // 1 then 2 are 3's bytes: the same puts in the same order)
 inline int cifNumbers(char* b, size_t cap, const float* x, size_t slot, const float* bfactors, int parts = 3) {
   char* p = b; char* const end = b + cap;
+  static const matrixjson::Fields flds;
   auto put = [&](float v, int precision) {
+    if (precision == 2 && v >= 0 && v < 99.99f && !std::signbit(v) && (size_t)(end - p) >= 6) {
+      const double scaled = (double)v * 100.0;
+      unsigned q = (unsigned)(scaled + 0.5);
+      q -= (q - scaled == 0.5) & (q & 1);
+      const unsigned skip = q < 1000;
+      const size_t len = 5 - skip;
+      memcpy(p, flds.text[q] + skip, len);
+      p += len;
+      return;
+    }
     if (std::isfinite(v)) {
       const auto r = std::to_chars(p, end, v, std::chars_format::fixed, precision);
       if (r.ec == std::errc()) { p = r.ptr; return; }
@@ -2630,6 +2664,9 @@ inline void writeConfidencesRaw(const std::string& pdbPath, const std::vector<si
                                 bool hasClash, double fractionDisordered, const std::string* contactText = nullptr,
                                 const std::vector<double>* maxContactPre = nullptr) {
   writeConfidencesFile(pdbPath, order, n, dense, plddt, contact, contactText, [&] {
+    const int cap = (matrixjson::fastRenderOn() && n >= 1100) ? 16 : 8;
+    const int parts = matrixjson::hostThreads((size_t)n * n, 65536, cap);
+    if (parts > 1) return matrixjson::renderParts(paePtr, n, parts);
     std::vector<std::string> text(1);
     text[0].reserve((size_t)n * n * 7 + 64);
     text[0] += '[';

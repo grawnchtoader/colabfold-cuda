@@ -593,7 +593,26 @@ inline StructureScores structureScoresFast(const std::vector<float>& x, const Fo
   static const bool fastOn = !(getenv("AF3_FAST_SCORE") && !atoi(getenv("AF3_FAST_SCORE")));
   if (!fastOn) return structureScores(x);
   const int hw = std::max(1, (int)std::thread::hardware_concurrency());
-  const int nt = std::max(1, std::min(parallelSamples > 1 ? 3 : hw, hw / std::max(1, parallelSamples)));
+  const int ps = std::max(1, parallelSamples);
+  static const int thrEnv = getenv("AF3_SCORE_THREADS") ? atoi(getenv("AF3_SCORE_THREADS")) : 0;
+  int nt;
+  if (thrEnv > 0) {
+    nt = thrEnv;
+  } else if (thrEnv < 0 || ps <= 1) {
+    nt = std::max(1, std::min(ps > 1 ? 3 : hw, hw / ps));
+  } else if (hw <= ps) {
+    nt = 1;
+  } else {
+    // Makespan-optimal nt in [1..3] minimizing ceil(ps * nt / hw) / nt (ties -> smaller nt).
+    // 8-vCPU + ps=5 -> nt=3 (2 waves of T/3 = 0.67T vs legacy 8/5=1 -> 1.00T); 6-vCPU -> keeps nt=1.
+    nt = 1;
+    double bestSpan = (double)((ps + hw - 1) / hw);
+    for (int cand = 2; cand <= 3; ++cand) {
+      const int waves = (ps * cand + hw - 1) / hw;
+      const double span = (double)waves / (double)cand;
+      if (span + 1e-9 < bestSpan) { bestSpan = span; nt = cand; }
+    }
+  }
   return { protenixScores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data()) : hasClashFast(fa.atoms, fa.chains, x.data()),
            fractionDisorderedFast(fa.atoms, fa.chains, x.data(), nt) };
 }

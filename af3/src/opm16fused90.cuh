@@ -166,7 +166,144 @@ TR90_DEVI void decodeTile(int tile, int tilesI, int tilesJ, int& ti, int& tj) {
   tj = rem / bandI;
   ti = firstI + (rem - tj * bandI);
 }
+template <int SWZ>
+TR90_DEVI void decodeTileSwz(int tile, int tilesI, int tilesJ, int& ti, int& tj) {
+  const int tilesPerBand = SWZ * tilesJ;
+  const int band = tile / tilesPerBand;
+  const int rem = tile - band * tilesPerBand;
+  const int firstI = band * SWZ;
+  const int bandI = min(SWZ, tilesI - firstI);
+  tj = rem / bandI;
+  ti = firstI + (rem - tj * bandI);
+}
+TR90_DEVI void pfTmap(const CUtensorMap* m) {
+  asm volatile("prefetch.tensormap [%0];\n" :: "l"(m) : "memory");
+}
+TR90_DEVI uint32_t clusterRank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r));
+  return r;
+}
+TR90_DEVI void clusterSync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+}
+TR90_DEVI void barArriveCluster(uint64_t* b, uint32_t peerRank) {
+  uint32_t a = su(b), r;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(r) : "r"(a), "r"(peerRank));
+  asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];\n" :: "r"(r) : "memory");
+}
+template <int CL>
+TR90_DEVI void barArriveAll(uint64_t* b, uint32_t crank) {
+  barArrive(b);
+  if constexpr (CL == 2) {
+    barArriveCluster(b, crank ^ 1u);
+  }
+}
+TR90_DEVI void tma3Mcast(void* dst, const CUtensorMap* m, uint64_t* b, int x, int y, int z, uint16_t mask) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster "
+               "[%0], [%1, {%2, %3, %4}], [%5], %6;\n"
+               :: "r"(su(dst)), "l"(m), "r"(x), "r"(y), "r"(z), "r"(su(b)), "h"(mask) : "memory");
+}
+// Map cluster-tile index clTile -> (ti, tj, validOut, shareR) for CL in {1, 2, 4}.
+template <int CL>
+TR90_DEVI void decodeClTile(int clTile, int tilesI, int tilesJ, uint32_t crank,
+                            int& ti, int& tj, bool& validOut, bool& shareR) {
+  if constexpr (CL == 1) {
+    decodeTile(clTile, tilesI, tilesJ, ti, tj);
+    validOut = true;
+    shareR = false;
+  } else if constexpr (CL == 2) {
+    const int pairI = tilesI >> 1;
+    const int nMain = pairI * tilesJ;
+    if (clTile < nMain) {
+      int pi;
+      decodeTileSwz<4>(clTile, pairI, tilesJ, pi, tj);
+      ti = (pi << 1) + (int)crank;
+      validOut = true;
+      shareR = true;
+    } else {
+      const int pj = clTile - nMain;
+      ti = tilesI - 1;
+      const int tjRaw = (pj << 1) + (int)crank;
+      validOut = (tjRaw < tilesJ);
+      tj = validOut ? tjRaw : (tilesJ - 1);
+      shareR = false;
+    }
+  } else {
+    const int pairI = (tilesI + 1) >> 1;
+    const int pairJ = (tilesJ + 1) >> 1;
+    int pi, pj;
+    decodeTileSwz<4>(clTile, pairI, pairJ, pi, pj);
+    const int ri = (int)(crank >> 1);
+    const int rj = (int)(crank & 1u);
+    const int tiRaw = (pi << 1) + ri;
+    const int tjRaw = (pj << 1) + rj;
+    validOut = (tiRaw < tilesI) && (tjRaw < tilesJ);
+    ti = (tiRaw < tilesI) ? tiRaw : (tilesI - 1);
+    tj = (tjRaw < tilesJ) ? tjRaw : (tilesJ - 1);
+    shareR = true;
+  }
+}
+template <int CL>
+TR90_DEVI int totalClTilesDev(int tilesI, int tilesJ) {
+  if constexpr (CL == 1) { return tilesI * tilesJ; }
+  else if constexpr (CL == 2) { return (tilesI >> 1) * tilesJ + ((tilesI & 1) ? ((tilesJ + 1) >> 1) : 0); }
+  else { return ((tilesI + 1) >> 1) * ((tilesJ + 1) >> 1); }
+}
+template <int CL, int BK_S_ELEM>
+TR90_DEVI void issueLRStep(uint8_t* dst, const CUtensorMap* mL, const CUtensorMap* mR, uint64_t* bar,
+                           int ks, int i0, int j0, int cg, uint32_t crank, bool shareR) {
+  const int x = ks * BK_S_ELEM;
+  if constexpr (CL == 1) {
+    tma3(dst,         mL, bar, x, i0 * 8,        cg);
+    tma3(dst + 8192,  mL, bar, x, (i0 + 8) * 8,  cg);
+    tma3(dst + 16384, mL, bar, x, (i0 + 16) * 8, cg);
+    tma3(dst + 24576, mR, bar, x, j0 * 32,       0);
+    tma3(dst + 40960, mR, bar, x, (j0 + 4) * 32, 0);
+  } else if constexpr (CL == 2) {
+    if (shareR) {
+      tma3(dst,         mL, bar, x, i0 * 8,        cg);
+      tma3(dst + 8192,  mL, bar, x, (i0 + 8) * 8,  cg);
+      tma3(dst + 16384, mL, bar, x, (i0 + 16) * 8, cg);
+      if (crank == 0u) tma3Mcast(dst + 24576, mR, bar, x, j0 * 32,       0, 0x3u);
+      else             tma3Mcast(dst + 40960, mR, bar, x, (j0 + 4) * 32, 0, 0x3u);
+    } else {
+      if (crank == 0u) {
+        tma3Mcast(dst,        mL, bar, x, i0 * 8,        cg, 0x3u);
+        tma3Mcast(dst + 8192, mL, bar, x, (i0 + 8) * 8,  cg, 0x3u);
+      } else {
+        tma3Mcast(dst + 16384, mL, bar, x, (i0 + 16) * 8, cg, 0x3u);
+      }
+      tma3(dst + 24576, mR, bar, x, j0 * 32,       0);
+      tma3(dst + 40960, mR, bar, x, (j0 + 4) * 32, 0);
+    }
+  } else {
+    const uint32_t ri = crank >> 1, rj = crank & 1u;
+    const uint16_t maskL = (uint16_t)(0x3u << (ri * 2u));
+    const uint16_t maskR = (uint16_t)(0x5u << rj);
+    if (rj == 0u) {
+      tma3Mcast(dst,        mL, bar, x, i0 * 8,        cg, maskL);
+      tma3Mcast(dst + 8192, mL, bar, x, (i0 + 8) * 8,  cg, maskL);
+    } else {
+      tma3Mcast(dst + 16384, mL, bar, x, (i0 + 16) * 8, cg, maskL);
+    }
+    if (ri == 0u) tma3Mcast(dst + 24576, mR, bar, x, j0 * 32,       0, maskR);
+    else          tma3Mcast(dst + 40960, mR, bar, x, (j0 + 4) * 32, 0, maskR);
+  }
+}
 #endif
+
+// Env knob: AF3_OPM_CL2=1 (default, 2-CTA Cluster TMA Multicast sharing R & W) | 0 (CL=1 unicast + decoupled W warp + pfTmap).
+inline int opmClusterMode(int tiles, int sms) {
+  static const char* cl2Env = getenv("AF3_OPM_CL2");
+  if (cl2Env) return atoi(cl2Env) ? 2 : 1;
+  return (tiles >= 1200 && sms >= 132) ? 2 : 1;
+}
+inline int totalClTilesHost(int cl, int tilesI, int tilesJ) {
+  if (cl == 1) return tilesI * tilesJ;
+  if (cl == 2) return (tilesI >> 1) * tilesJ + ((tilesI & 1) ? ((tilesJ + 1) >> 1) : 0);
+  return ((tilesI + 1) >> 1) * ((tilesJ + 1) >> 1);
+}
 
 // Omit minBlocks=1 so ptxas honors setmaxnreg 40/232 with 0 spills (168 CTA-avg regs).
 __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Params p) {
@@ -496,7 +633,8 @@ inline void run(const half* Lcg, const half* Rt, const half* Wout, const float* 
 
 // 3-consumer-WG (192x256 tile, f16 Phase-1 accum + f32 Phase-3 accum, 0 spills, NST=3, W=2, SLABS_P=1) for 16a --approx.
 // (fable #894) the kernel's body; KEEP: the f32 addend of every element written to `keep` beside the add (trunk.cuh opm0)
-template <bool KEEP>
+// Track I (I1): 100% bit-exact decoupled W producer warp (warp 1) + pfTmap + CL=2 (2x1) & CL=4 (2x2) Cluster TMA Multicast.
+template <bool KEEP, int CL = 1>
 __device__ __forceinline__ void opm16Fused3WgBody(const Params& p, float* const keep) {
 #if LF_GIN90
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -512,24 +650,28 @@ __device__ __forceinline__ void opm16Fused3WgBody(const Params& p, float* const 
   const int wg = __shfl_sync(~0u, tid >> 7, 0);
   if (tid < C) sBias[tid] = p.bias[tid];
   if (tid == 0) {
+    pfTmap(&p.mL); pfTmap(&p.mR); pfTmap(&p.mW);
 #pragma unroll
-    for (int s = 0; s < NST; ++s) { barInit(lrFull + s, 1); barInit(lrEmpty + s, Lay3::NC * 4); }
+    for (int s = 0; s < NST; ++s) { barInit(lrFull + s, 1); barInit(lrEmpty + s, CL * Lay3::NC); }
 #pragma unroll
-    for (int s = 0; s < NST_W; ++s) { barInit(wFull + s, 1); barInit(wEmpty + s, Lay3::NC * 4); }
+    for (int s = 0; s < NST_W; ++s) { barInit(wFull + s, 1); barInit(wEmpty + s, CL * Lay3::NC); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
-
-  const int nStepsS = p.Sp >> 6;
-  const int stride = (int)gridDim.x;
+  if constexpr (CL > 1) { clusterSync(); }
 
   if (wg == 0) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    const uint32_t crank = (CL > 1) ? clusterRank() : 0u;
+    const int clStart = (CL == 1) ? (int)blockIdx.x : (CL == 2) ? (int)(blockIdx.x >> 1) : (int)(blockIdx.x >> 2);
+    const int clStride = (CL == 1) ? (int)gridDim.x : (CL == 2) ? (int)(gridDim.x >> 1) : (int)(gridDim.x >> 2);
+    const int clTotal = totalClTilesDev<CL>(p.tilesI, p.tilesJ);
     if (warp == 0 && lane == 0) {
-      int lrStep = 0, wStep = 0;
-      for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
-        int ti, tj;
-        decodeTile(tile, p.tilesI, p.tilesJ, ti, tj);
+      const int nStepsS = p.Sp >> 6;
+      int lrStep = 0;
+      for (int clTile = clStart; clTile < clTotal; clTile += clStride) {
+        int ti, tj; bool validOut, shareR;
+        decodeClTile<CL>(clTile, p.tilesI, p.tilesJ, crank, ti, tj, validOut, shareR);
         const int i0 = ti * 24, j0 = tj * 8;
         for (int cg = 0; cg < 4; ++cg) {
           for (int ks = 0; ks < nStepsS; ++ks) {
@@ -538,189 +680,210 @@ __device__ __forceinline__ void opm16Fused3WgBody(const Params& p, float* const 
             if (lrStep >= NST) barWait(lrEmpty + sl, ph);
             uint8_t* dst = sLR + sl * Lay3::LRB;
             barExpect(lrFull + sl, Lay3::LRB);
-            tma3(dst,          &p.mL, lrFull + sl, ks * 64, i0 * 8,        cg);
-            tma3(dst + 8192,   &p.mL, lrFull + sl, ks * 64, (i0 + 8) * 8,  cg);
-            tma3(dst + 16384,  &p.mL, lrFull + sl, ks * 64, (i0 + 16) * 8, cg);
-            tma3(dst + 24576,  &p.mR, lrFull + sl, ks * 64, j0 * 32,       0);
-            tma3(dst + 40960,  &p.mR, lrFull + sl, ks * 64, (j0 + 4) * 32, 0);
+            issueLRStep<CL, BK_S>(dst, &p.mL, &p.mR, lrFull + sl, ks, i0, j0, cg, crank, shareR);
             ++lrStep;
           }
-          for (int kw = 0; kw < 4; ++kw) {
-            const int sl = wStep & 1;
-            const uint32_t ph = ((wStep >> 1) & 1) ^ 1;
-            if (wStep >= NST_W) barWait(wEmpty + sl, ph);
-            uint8_t* dst = sW + sl * Lay3::WB;
-            barExpect(wFull + sl, Lay3::WB);
-            tma3(dst, &p.mW, wFull + sl, cg * 256 + kw * 64, 0, 0);
-            ++wStep;
+        }
+      }
+    } else if (warp == 1 && lane == 0) {
+      int wStep = 0;
+      for (int clTile = clStart; clTile < clTotal; clTile += clStride) {
+        for (int kw = 0; kw < 16; ++kw) {
+          const int sl = wStep & 1;
+          const uint32_t ph = ((wStep >> 1) & 1) ^ 1;
+          if (wStep >= NST_W) barWait(wEmpty + sl, ph);
+          uint8_t* dst = sW + sl * Lay3::WB;
+          barExpect(wFull + sl, Lay3::WB);
+          if constexpr (CL == 1) {
+            tma3(dst, &p.mW, wFull + sl, kw * 64, 0, 0);
+          } else if constexpr (CL == 2) {
+            if (((uint32_t)kw & 1u) == crank) tma3Mcast(dst, &p.mW, wFull + sl, kw * 64, 0, 0, 0x3u);
+          } else {
+            if (((uint32_t)kw & 3u) == crank) tma3Mcast(dst, &p.mW, wFull + sl, kw * 64, 0, 0, 0xFu);
           }
+          ++wStep;
         }
       }
     }
-    return;
+  } else {
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+    const uint32_t crank = (CL > 1) ? clusterRank() : 0u;
+    const int clStart = (CL == 1) ? (int)blockIdx.x : (CL == 2) ? (int)(blockIdx.x >> 1) : (int)(blockIdx.x >> 2);
+    const int clStride = (CL == 1) ? (int)gridDim.x : (CL == 2) ? (int)(gridDim.x >> 1) : (int)(gridDim.x >> 2);
+    const int clTotal = totalClTilesDev<CL>(p.tilesI, p.tilesJ);
+    const int nStepsS = p.Sp >> 6;
+    const int cw = wg - 1;
+    const int wiw = (tid >> 5) & 3;
+    const int g = lane >> 2, tig = lane & 3;
+    const bool wgLead = (wiw == 0 && lane == 0);
+    uint8_t* myP = sP + cw * Lay3::PB_WG;
+    const uint32_t myP_u = su(myP);
+    const uint32_t aBase0 = su(sLR + cw * 8192);
+    const uint32_t bBase0 = su(sLR + Lay3::LB);
+    const uint32_t wBase0 = su(sW);
+
+    int lrStep = 0, wStep = 0;
+    for (int clTile = clStart; clTile < clTotal; clTile += clStride) {
+      int ti, tj; bool validOut, shareR;
+      decodeClTile<CL>(clTile, p.tilesI, p.tilesJ, crank, ti, tj, validOut, shareR);
+      const int iBase = ti * 24 + cw * 8, jBase = tj * 8;
+      float accOut[64];
+#pragma unroll
+      for (int i = 0; i < 64; ++i) accOut[i] = 0.f;
+      for (int cg = 0; cg < 4; ++cg) {
+        uint32_t accP[64];
+#pragma unroll
+        for (int i = 0; i < 64; ++i) accP[i] = 0u;
+        int prevSl = 0;
+        auto stepKs = [&](auto sdTag) {
+          constexpr int SD = decltype(sdTag)::value;
+          const int sl = lrStep % NST;
+          const uint32_t ph = (lrStep / NST) & 1;
+          barWait(lrFull + sl, ph);
+          const uint64_t dA = desc128(aBase0 + (uint32_t)(sl * Lay3::LRB));
+          const uint64_t dB = desc128(bBase0 + (uint32_t)(sl * Lay3::LRB));
+          wgFence();
+          mmaN256_f16<SD>(accP, dA, dB);
+          mmaN256_f16<1>(accP, dA + 2ull, dB + 2ull);
+          mmaN256_f16<1>(accP, dA + 4ull, dB + 4ull);
+          mmaN256_f16<1>(accP, dA + 6ull, dB + 6ull);
+          wgCommit();
+          if constexpr (SD == 1) {
+            wgWait<1>();
+            if (wgLead) barArriveAll<CL>(lrEmpty + prevSl, crank);
+          }
+          prevSl = sl;
+          ++lrStep;
+        };
+        if (nStepsS > 0) {
+          stepKs(std::integral_constant<int, 0>{});
+          for (int ks = 1; ks < nStepsS; ++ks) stepKs(std::integral_constant<int, 1>{});
+          wgWait<0>();
+          if (wgLead) barArriveAll<CL>(lrEmpty + prevSl, crank);
+        }
+
+        uint32_t pk[64];
+#pragma unroll
+        for (int jl = 0; jl < 8; ++jl)
+#pragma unroll
+          for (int db = 0; db < 4; ++db) {
+            const int cb = jl * 4 + db;
+            pk[jl * 8 + db]     = accP[cb * 2 + 0];
+            pk[jl * 8 + 4 + db] = accP[cb * 2 + 1];
+          }
+
+        auto stepB = [&](int b, auto sdTag) {
+          constexpr int SD = decltype(sdTag)::value;
+          if constexpr (SD == 1) { asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory"); }
+          if (wiw == b) {
+            const int r = lane & 7, mq = lane >> 3;
+            const uint32_t aLo = myP_u + (uint32_t)(r * 128 + ((mq ^ r) << 4));
+            const uint32_t aHi = myP_u + (uint32_t)(r * 128 + (((mq + 4) ^ r) << 4));
+#pragma unroll
+            for (int jl = 0; jl < 8; ++jl) {
+              const uint32_t* lo = pk + jl * 8;
+              const uint32_t* hi = pk + jl * 8 + 4;
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                           :: "r"(aLo + (uint32_t)(jl * 1024)), "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]) : "memory");
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                           :: "r"(aHi + (uint32_t)(jl * 1024)), "r"(hi[0]), "r"(hi[1]), "r"(hi[2]), "r"(hi[3]) : "memory");
+            }
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+
+          const int sl = wStep & 1;
+          const uint32_t ph = (wStep >> 1) & 1;
+          barWait(wFull + sl, ph);
+          const uint64_t dA = desc128(myP_u);
+          const uint64_t dB = desc128(wBase0 + (uint32_t)(sl * Lay3::WB));
+          wgFence();
+          mmaN128<SD>(accOut, dA, dB);
+          mmaN128<1>(accOut, dA + 2ull, dB + 2ull);
+          mmaN128<1>(accOut, dA + 4ull, dB + 4ull);
+          mmaN128<1>(accOut, dA + 6ull, dB + 6ull);
+          wgCommit();
+          wgWait<0>();
+          if (wgLead) barArriveAll<CL>(wEmpty + sl, crank);
+          ++wStep;
+        };
+        if (cg == 0) {
+          stepB(0, std::integral_constant<int, 0>{});
+          stepB(1, std::integral_constant<int, 1>{});
+          stepB(2, std::integral_constant<int, 1>{});
+          stepB(3, std::integral_constant<int, 1>{});
+        } else {
+          stepB(0, std::integral_constant<int, 1>{});
+          stepB(1, std::integral_constant<int, 1>{});
+          stepB(2, std::integral_constant<int, 1>{});
+          stepB(3, std::integral_constant<int, 1>{});
+        }
+      }
+
+      const int pr0 = wiw * 16 + g, pr1 = pr0 + 8;
+      const int i0 = iBase + (pr0 & 7), j0 = jBase + (pr0 >> 3);
+      const int i1 = iBase + (pr1 & 7), j1 = jBase + (pr1 >> 3);
+      const bool ok0 = validOut && (i0 < p.n && j0 < p.n);
+      const bool ok1 = validOut && (i1 < p.n && j1 < p.n);
+      const float n0 = ok0 ? __ldg(p.norm + (size_t)i0 * p.n + j0) : 0.f;
+      const float n1 = ok1 ? __ldg(p.norm + (size_t)i1 * p.n + j1) : 0.f;
+      const float inv0 = 1.f / (p.after ? fmaxf(n0, 1.f) : (1e-3f + n0));
+      const float inv1 = 1.f / (p.after ? fmaxf(n1, 1.f) : (1e-3f + n1));
+      uint32_t ovf = 0u;
+      if (ok0) {
+        zs::T* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const int col = nb * 8 + tig * 2;
+          const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
+          const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+          const float2 cf = zs::up2(cur);
+          float v0 = p.after ? (p.up * accOut[nb * 4 + 0] * inv0 + bv.x) : ((bv.x + p.up * accOut[nb * 4 + 0]) * inv0);
+          float v1 = p.after ? (p.up * accOut[nb * 4 + 1] * inv0 + bv.y) : ((bv.y + p.up * accOut[nb * 4 + 1]) * inv0);
+          const zs::T2 res = zs::pk2(cf.x + v0, cf.y + v1);
+          ovf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
+          *reinterpret_cast<zs::T2*>(dst + col) = res;
+          if constexpr (KEEP) { *reinterpret_cast<float2*>(keep + ((size_t)i0 * p.n + j0) * C + col) = make_float2(v0, v1); }
+        }
+      }
+      if (ok1) {
+        zs::T* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const int col = nb * 8 + tig * 2;
+          const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
+          const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+          const float2 cf = zs::up2(cur);
+          float v2 = p.after ? (p.up * accOut[nb * 4 + 2] * inv1 + bv.x) : ((bv.x + p.up * accOut[nb * 4 + 2]) * inv1);
+          float v3 = p.after ? (p.up * accOut[nb * 4 + 3] * inv1 + bv.y) : ((bv.y + p.up * accOut[nb * 4 + 3]) * inv1);
+          const zs::T2 res = zs::pk2(cf.x + v2, cf.y + v3);
+          ovf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
+          *reinterpret_cast<zs::T2*>(dst + col) = res;
+          if constexpr (KEEP) { *reinterpret_cast<float2*>(keep + ((size_t)i1 * p.n + j1) * C + col) = make_float2(v2, v3); }
+        }
+      }
+      if (ovf & 0x80008000u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
+    }
   }
-
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
-  const int cw = wg - 1;
-  const int wiw = (tid >> 5) & 3;
-  const int g = lane >> 2, tig = lane & 3;
-  const bool wlead = (lane == 0);
-  uint8_t* myP = sP + cw * Lay3::PB_WG;
-  const uint32_t myP_u = su(myP);
-  const uint32_t aBase0 = su(sLR + cw * 8192);
-  const uint32_t bBase0 = su(sLR + Lay3::LB);
-  const uint32_t wBase0 = su(sW);
-
-  int lrStep = 0, wStep = 0;
-  for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
-    int ti, tj;
-    decodeTile(tile, p.tilesI, p.tilesJ, ti, tj);
-    const int iBase = ti * 24 + cw * 8, jBase = tj * 8;
-    float accOut[64];
-#pragma unroll
-    for (int i = 0; i < 64; ++i) accOut[i] = 0.f;
-    for (int cg = 0; cg < 4; ++cg) {
-      uint32_t accP[64];
-#pragma unroll
-      for (int i = 0; i < 64; ++i) accP[i] = 0u;
-      int prevSl = 0;
-      auto stepKs = [&](auto sdTag) {
-        constexpr int SD = decltype(sdTag)::value;
-        const int sl = lrStep % NST;
-        const uint32_t ph = (lrStep / NST) & 1;
-        barWait(lrFull + sl, ph);
-        const uint64_t dA = desc128(aBase0 + (uint32_t)(sl * Lay3::LRB));
-        const uint64_t dB = desc128(bBase0 + (uint32_t)(sl * Lay3::LRB));
-        wgFence();
-        mmaN256_f16<SD>(accP, dA, dB);
-        mmaN256_f16<1>(accP, dA + 2ull, dB + 2ull);
-        mmaN256_f16<1>(accP, dA + 4ull, dB + 4ull);
-        mmaN256_f16<1>(accP, dA + 6ull, dB + 6ull);
-        wgCommit();
-        if constexpr (SD == 1) {
-          wgWait<1>();
-          if (wlead) barArrive(lrEmpty + prevSl);
-        }
-        prevSl = sl;
-        ++lrStep;
-      };
-      if (nStepsS > 0) {
-        stepKs(std::integral_constant<int, 0>{});
-        for (int ks = 1; ks < nStepsS; ++ks) stepKs(std::integral_constant<int, 1>{});
-        wgWait<0>();
-        if (wlead) barArrive(lrEmpty + prevSl);
-      }
-
-      uint32_t pk[64];
-#pragma unroll
-      for (int jl = 0; jl < 8; ++jl)
-#pragma unroll
-        for (int db = 0; db < 4; ++db) {
-          const int cb = jl * 4 + db;
-          pk[jl * 8 + db]     = accP[cb * 2 + 0];
-          pk[jl * 8 + 4 + db] = accP[cb * 2 + 1];
-        }
-
-      auto stepB = [&](int b, auto sdTag) {
-        constexpr int SD = decltype(sdTag)::value;
-        if constexpr (SD == 1) asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
-        if (wiw == b) {
-          const int r = lane & 7, mq = lane >> 3;
-          const uint32_t aLo = myP_u + (uint32_t)(r * 128 + ((mq ^ r) << 4));
-          const uint32_t aHi = myP_u + (uint32_t)(r * 128 + (((mq + 4) ^ r) << 4));
-#pragma unroll
-          for (int jl = 0; jl < 8; ++jl) {
-            const uint32_t* lo = pk + jl * 8;
-            const uint32_t* hi = pk + jl * 8 + 4;
-            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
-                         :: "r"(aLo + (uint32_t)(jl * 1024)), "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]) : "memory");
-            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
-                         :: "r"(aHi + (uint32_t)(jl * 1024)), "r"(hi[0]), "r"(hi[1]), "r"(hi[2]), "r"(hi[3]) : "memory");
-          }
-        }
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-        asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
-
-        const int sl = wStep & 1;
-        const uint32_t ph = (wStep >> 1) & 1;
-        barWait(wFull + sl, ph);
-        const uint64_t dA = desc128(myP_u);
-        const uint64_t dB = desc128(wBase0 + (uint32_t)(sl * Lay3::WB));
-        wgFence();
-        mmaN128<SD>(accOut, dA, dB);
-        mmaN128<1>(accOut, dA + 2ull, dB + 2ull);
-        mmaN128<1>(accOut, dA + 4ull, dB + 4ull);
-        mmaN128<1>(accOut, dA + 6ull, dB + 6ull);
-        wgCommit();
-        wgWait<0>();
-        if (wlead) barArrive(wEmpty + sl);
-        ++wStep;
-      };
-      if (cg == 0) {
-        stepB(0, std::integral_constant<int, 0>{});
-        stepB(1, std::integral_constant<int, 1>{});
-        stepB(2, std::integral_constant<int, 1>{});
-        stepB(3, std::integral_constant<int, 1>{});
-      } else {
-        stepB(0, std::integral_constant<int, 1>{});
-        stepB(1, std::integral_constant<int, 1>{});
-        stepB(2, std::integral_constant<int, 1>{});
-        stepB(3, std::integral_constant<int, 1>{});
-      }
-    }
-
-    const int pr0 = wiw * 16 + g, pr1 = pr0 + 8;
-    const int i0 = iBase + (pr0 & 7), j0 = jBase + (pr0 >> 3);
-    const int i1 = iBase + (pr1 & 7), j1 = jBase + (pr1 >> 3);
-    const bool ok0 = (i0 < p.n && j0 < p.n);
-    const bool ok1 = (i1 < p.n && j1 < p.n);
-    const float n0 = ok0 ? __ldg(p.norm + (size_t)i0 * p.n + j0) : 0.f;
-    const float n1 = ok1 ? __ldg(p.norm + (size_t)i1 * p.n + j1) : 0.f;
-    const float inv0 = 1.f / (p.after ? fmaxf(n0, 1.f) : (1e-3f + n0));
-    const float inv1 = 1.f / (p.after ? fmaxf(n1, 1.f) : (1e-3f + n1));
-    uint32_t ovf = 0u;
-    if (ok0) {
-      zs::T* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
-#pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const int col = nb * 8 + tig * 2;
-        const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
-        const float2 cf = zs::up2(cur);
-        float v0 = p.after ? (p.up * accOut[nb * 4 + 0] * inv0 + bv.x) : ((bv.x + p.up * accOut[nb * 4 + 0]) * inv0);
-        float v1 = p.after ? (p.up * accOut[nb * 4 + 1] * inv0 + bv.y) : ((bv.y + p.up * accOut[nb * 4 + 1]) * inv0);
-        const zs::T2 res = zs::pk2(cf.x + v0, cf.y + v1);
-        ovf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
-        *reinterpret_cast<zs::T2*>(dst + col) = res;
-        if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i0 * p.n + j0) * C + col) = make_float2(v0, v1);
-      }
-    }
-    if (ok1) {
-      zs::T* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
-#pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const int col = nb * 8 + tig * 2;
-        const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
-        const float2 cf = zs::up2(cur);
-        float v2 = p.after ? (p.up * accOut[nb * 4 + 2] * inv1 + bv.x) : ((bv.x + p.up * accOut[nb * 4 + 2]) * inv1);
-        float v3 = p.after ? (p.up * accOut[nb * 4 + 3] * inv1 + bv.y) : ((bv.y + p.up * accOut[nb * 4 + 3]) * inv1);
-        const zs::T2 res = zs::pk2(cf.x + v2, cf.y + v3);
-        ovf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
-        *reinterpret_cast<zs::T2*>(dst + col) = res;
-        if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i1 * p.n + j1) * C + col) = make_float2(v2, v3);
-      }
-    }
-    if (ovf & 0x80008000u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
+  if constexpr (CL > 1) {
+    __syncthreads();
+    clusterSync();
   }
 #else
   if (threadIdx.x == 0) __trap();
 #endif
 }
-__global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Params p) { opm16Fused3WgBody<false>(p, nullptr); }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define AF3_OPM_CL2 __cluster_dims__(2, 1, 1)
+#else
+#define AF3_OPM_CL2
+#endif
+__global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Params p) { opm16Fused3WgBody<false, 1>(p, nullptr); }
+__global__ void AF3_OPM_CL2 __launch_bounds__(512) opm16Fused3WgCl2K(const __grid_constant__ Params p) { opm16Fused3WgBody<false, 2>(p, nullptr); }
 // (fable #894) the keeping twin: launched only by an eager pass whose update the later passes add again
 struct ParamsKeep { Params p; float* keep; };
-__global__ void __launch_bounds__(512) opm16Fused3WgKeepK(const __grid_constant__ ParamsKeep q) { opm16Fused3WgBody<true>(q.p, q.keep); }
+__global__ void __launch_bounds__(512) opm16Fused3WgKeepK(const __grid_constant__ ParamsKeep q) { opm16Fused3WgBody<true, 1>(q.p, q.keep); }
+__global__ void AF3_OPM_CL2 __launch_bounds__(512) opm16Fused3WgKeepCl2K(const __grid_constant__ ParamsKeep q) { opm16Fused3WgBody<true, 2>(q.p, q.keep); }
 
 inline bool canRun3Wg() {
   static const bool on = !(getenv("AF3_OPM16_3WG") && !atoi(getenv("AF3_OPM16_3WG")));
@@ -757,15 +920,25 @@ inline void run3Wg(const half* Lcg, const half* Rt, const half* Wout, const floa
 
   static LF_TLS bool attr3 = false;
   if (!attr3) {
-    CK(cudaFuncSetAttribute(opm16Fused3WgK, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay3::SMEM));
-    CK(cudaFuncSetAttribute(opm16Fused3WgKeepK, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay3::SMEM));
+    CK(cudaFuncSetAttribute(opm16Fused3WgK,        cudaFuncAttributeMaxDynamicSharedMemorySize, Lay3::SMEM));
+    CK(cudaFuncSetAttribute(opm16Fused3WgCl2K,     cudaFuncAttributeMaxDynamicSharedMemorySize, Lay3::SMEM));
+    CK(cudaFuncSetAttribute(opm16Fused3WgKeepK,    cudaFuncAttributeMaxDynamicSharedMemorySize, Lay3::SMEM));
+    CK(cudaFuncSetAttribute(opm16Fused3WgKeepCl2K, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay3::SMEM));
     attr3 = true;
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const int grid = std::min(sms, p.tiles);
+  const int cl = opmClusterMode(p.tiles, sms);
+  const int clTotal = totalClTilesHost(cl, p.tilesI, p.tilesJ);
+  const int grid = std::min(sms / cl, clTotal) * cl;
   fl90::PV_HACC_USED = true;
-  if (keep) { const ParamsKeep q{p, keep}; opm16Fused3WgKeepK<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(q); }
-  else opm16Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(p);
+  if (keep) {
+    const ParamsKeep q{p, keep};
+    if (cl == 2) opm16Fused3WgKeepCl2K<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(q);
+    else         opm16Fused3WgKeepK<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(q);
+  } else {
+    if (cl == 2) opm16Fused3WgCl2K<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(p);
+    else         opm16Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(p);
+  }
   CK(cudaGetLastError());
 }
 
@@ -860,7 +1033,8 @@ TR90_DEVI uint32_t pack4_e4m3_ovf(uint32_t hLo, uint32_t hHi, uint32_t sc2, uint
 #endif
 
 // (fable #894) the kernel's body; KEEP: the f32 addend of every element written to `keep` beside the add (trunk.cuh opm0)
-template <bool KEEP>
+// Track I (I1): 100% bit-exact CL=2 (2x1) & CL=4 (2x2) Cluster TMA Multicast for L/R/W + pfTmap + 1-per-WG empty arrives.
+template <bool KEEP, int CL = 1>
 __device__ __forceinline__ void opm8Fused3WgBody(const Params8& p, float* const keep) {
 #if LF_GIN90
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -876,24 +1050,28 @@ __device__ __forceinline__ void opm8Fused3WgBody(const Params8& p, float* const 
   const int wg = __shfl_sync(~0u, tid >> 7, 0);
   if (tid < C) sBias[tid] = p.bias[tid];
   if (tid == 0) {
+    pfTmap(&p.mL); pfTmap(&p.mR); pfTmap(&p.mW);
 #pragma unroll
-    for (int s = 0; s < NST; ++s) { barInit(lrFull + s, 1); barInit(lrEmpty + s, Lay8_3::NC * 4); }
+    for (int s = 0; s < NST; ++s) { barInit(lrFull + s, 1); barInit(lrEmpty + s, CL * Lay8_3::NC); }
 #pragma unroll
-    for (int s = 0; s < NST_W; ++s) { barInit(wFull + s, 1); barInit(wEmpty + s, Lay8_3::NC * 4); }
+    for (int s = 0; s < NST_W; ++s) { barInit(wFull + s, 1); barInit(wEmpty + s, CL * Lay8_3::NC); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
-
-  const int nStepsS = p.Sp >> 7;
-  const int stride = (int)gridDim.x;
+  if constexpr (CL > 1) { clusterSync(); }
 
   if (wg == 0) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    const uint32_t crank = (CL > 1) ? clusterRank() : 0u;
+    const int clStart = (CL == 1) ? (int)blockIdx.x : (CL == 2) ? (int)(blockIdx.x >> 1) : (int)(blockIdx.x >> 2);
+    const int clStride = (CL == 1) ? (int)gridDim.x : (CL == 2) ? (int)(gridDim.x >> 1) : (int)(gridDim.x >> 2);
+    const int clTotal = totalClTilesDev<CL>(p.tilesI, p.tilesJ);
     if (warp == 0 && lane == 0) {
+      const int nStepsS = p.Sp >> 7;
       int lrStep = 0;
-      for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
-        int ti, tj;
-        decodeTile(tile, p.tilesI, p.tilesJ, ti, tj);
+      for (int clTile = clStart; clTile < clTotal; clTile += clStride) {
+        int ti, tj; bool validOut, shareR;
+        decodeClTile<CL>(clTile, p.tilesI, p.tilesJ, crank, ti, tj, validOut, shareR);
         const int i0 = ti * 24, j0 = tj * 8;
         for (int cg = 0; cg < 4; ++cg) {
           for (int ks = 0; ks < nStepsS; ++ks) {
@@ -902,191 +1080,209 @@ __device__ __forceinline__ void opm8Fused3WgBody(const Params8& p, float* const 
             if (lrStep >= NST) barWait(lrEmpty + sl, ph);
             uint8_t* dst = sLR + sl * Lay8_3::LRB;
             barExpect(lrFull + sl, Lay8_3::LRB);
-            tma3(dst,         &p.mL, lrFull + sl, ks * 128, i0 * 8,        cg);
-            tma3(dst + 8192,  &p.mL, lrFull + sl, ks * 128, (i0 + 8) * 8,  cg);
-            tma3(dst + 16384, &p.mL, lrFull + sl, ks * 128, (i0 + 16) * 8, cg);
-            tma3(dst + 24576, &p.mR, lrFull + sl, ks * 128, j0 * 32,       0);
-            tma3(dst + 40960, &p.mR, lrFull + sl, ks * 128, (j0 + 4) * 32, 0);
+            issueLRStep<CL, Lay8_3::BK_S8>(dst, &p.mL, &p.mR, lrFull + sl, ks, i0, j0, cg, crank, shareR);
             ++lrStep;
           }
         }
       }
     } else if (warp == 1 && lane == 0) {
       int wStep = 0;
-      for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
+      for (int clTile = clStart; clTile < clTotal; clTile += clStride) {
         for (int kw = 0; kw < 8; ++kw) {
           const int sl = wStep & 1;
           const uint32_t ph = ((wStep >> 1) & 1) ^ 1;
           if (wStep >= NST_W) barWait(wEmpty + sl, ph);
           uint8_t* dst = sW + sl * Lay8_3::WB;
           barExpect(wFull + sl, Lay8_3::WB);
-          tma3(dst, &p.mW, wFull + sl, kw * 128, 0, 0);
+          if constexpr (CL == 1) {
+            tma3(dst, &p.mW, wFull + sl, kw * 128, 0, 0);
+          } else if constexpr (CL == 2) {
+            if (((uint32_t)kw & 1u) == crank) tma3Mcast(dst, &p.mW, wFull + sl, kw * 128, 0, 0, 0x3u);
+          } else {
+            if (((uint32_t)kw & 3u) == crank) tma3Mcast(dst, &p.mW, wFull + sl, kw * 128, 0, 0, 0xFu);
+          }
           ++wStep;
         }
       }
     }
-    return;
-  }
+  } else {
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+    const uint32_t crank = (CL > 1) ? clusterRank() : 0u;
+    const int clStart = (CL == 1) ? (int)blockIdx.x : (CL == 2) ? (int)(blockIdx.x >> 1) : (int)(blockIdx.x >> 2);
+    const int clStride = (CL == 1) ? (int)gridDim.x : (CL == 2) ? (int)(gridDim.x >> 1) : (int)(gridDim.x >> 2);
+    const int clTotal = totalClTilesDev<CL>(p.tilesI, p.tilesJ);
+    const int nStepsS = p.Sp >> 7;
+    const int cw = wg - 1;
+    const int wiw = (tid >> 5) & 3;
+    const int g = lane >> 2, tig = lane & 3;
+    const bool wgLead = (wiw == 0 && lane == 0);
+    uint8_t* myP = sP + cw * Lay8_3::PB_WG;
+    const uint32_t myP_u = su(myP);
+    const uint32_t aBase0 = su(sLR + cw * 8192);
+    const uint32_t bBase0 = su(sLR + Lay8_3::LB);
+    const uint32_t wBase0 = su(sW);
+    const __half2 scH = __float2half2_rn(p.pScale);
+    const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH);
+    const float outScale = p.up * (*p.wScaleInv);
+    const int stR = lane & 7, stMq = (wiw & 1) * 4 + (lane >> 3);
+    const uint32_t stBase = myP_u + (uint32_t)(stR * 128 + ((stMq ^ stR) << 4));
 
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
-  const int cw = wg - 1;
-  const int wiw = (tid >> 5) & 3;
-  const int g = lane >> 2, tig = lane & 3;
-  const bool wlead = (lane == 0);
-  uint8_t* myP = sP + cw * Lay8_3::PB_WG;
-  const uint32_t myP_u = su(myP);
-  const uint32_t aBase0 = su(sLR + cw * 8192);
-  const uint32_t bBase0 = su(sLR + Lay8_3::LB);
-  const uint32_t wBase0 = su(sW);
-  const __half2 scH = __float2half2_rn(p.pScale);
-  const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH);
-  const float outScale = p.up * (*p.wScaleInv);
-  const int stR = lane & 7, stMq = (wiw & 1) * 4 + (lane >> 3);
-  const uint32_t stBase = myP_u + (uint32_t)(stR * 128 + ((stMq ^ stR) << 4));
-
-  uint32_t rawInf = 0u, scMax = 0u, bfOvf = 0u;
-  int lrStep = 0, wStep = 0;
-  for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
-    int ti, tj;
-    decodeTile(tile, p.tilesI, p.tilesJ, ti, tj);
-    const int iBase = ti * 24 + cw * 8, jBase = tj * 8;
-    float accOut[64];
+    uint32_t rawInf = 0u, scMax = 0u, bfOvf = 0u;
+    int lrStep = 0, wStep = 0;
+    for (int clTile = clStart; clTile < clTotal; clTile += clStride) {
+      int ti, tj; bool validOut, shareR;
+      decodeClTile<CL>(clTile, p.tilesI, p.tilesJ, crank, ti, tj, validOut, shareR);
+      const int iBase = ti * 24 + cw * 8, jBase = tj * 8;
+      float accOut[64];
 #pragma unroll
-    for (int i = 0; i < 64; ++i) accOut[i] = 0.f;
-    for (int cg = 0; cg < 4; ++cg) {
-      uint32_t accP[64];
+      for (int i = 0; i < 64; ++i) accOut[i] = 0.f;
+      for (int cg = 0; cg < 4; ++cg) {
+        uint32_t accP[64];
 #pragma unroll
-      for (int i = 0; i < 64; ++i) accP[i] = 0u;
-      int prevSl = 0;
-      auto stepKs = [&](auto sdTag) {
-        constexpr int SD = decltype(sdTag)::value;
-        const int sl = lrStep % NST;
-        const uint32_t ph = (lrStep / NST) & 1;
-        barWait(lrFull + sl, ph);
-        const uint64_t dA = desc128(aBase0 + (uint32_t)(sl * Lay8_3::LRB));
-        const uint64_t dB = desc128(bBase0 + (uint32_t)(sl * Lay8_3::LRB));
-        wgFence();
-        mmaN256_e8h<SD>(accP, dA, dB);
-        mmaN256_e8h<1>(accP, dA + 2ull, dB + 2ull);
-        mmaN256_e8h<1>(accP, dA + 4ull, dB + 4ull);
-        mmaN256_e8h<1>(accP, dA + 6ull, dB + 6ull);
-        wgCommit();
-        if constexpr (SD == 1) {
-          wgWait<1>();
-          if (wlead) barArrive(lrEmpty + prevSl);
-        }
-        prevSl = sl;
-        ++lrStep;
-      };
-      if (nStepsS > 0) {
-        stepKs(std::integral_constant<int, 0>{});
-        for (int ks = 1; ks < nStepsS; ++ks) stepKs(std::integral_constant<int, 1>{});
-        wgWait<0>();
-        if (wlead) barArrive(lrEmpty + prevSl);
-      }
-
-      uint32_t pk[32];
-#pragma unroll
-      for (int jl = 0; jl < 8; ++jl) {
-        const int b = jl * 8;
-        pk[jl * 4 + 0] = pack4_e4m3_ovf(accP[b + 0], accP[b + 2], sc2, rawInf, scMax);
-        pk[jl * 4 + 1] = pack4_e4m3_ovf(accP[b + 4], accP[b + 6], sc2, rawInf, scMax);
-        pk[jl * 4 + 2] = pack4_e4m3_ovf(accP[b + 1], accP[b + 3], sc2, rawInf, scMax);
-        pk[jl * 4 + 3] = pack4_e4m3_ovf(accP[b + 5], accP[b + 7], sc2, rawInf, scMax);
-      }
-
-      auto stepHalf = [&](int halfIdx, auto sdTag) {
-        constexpr int SD = decltype(sdTag)::value;
-        if constexpr (SD == 1) asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
-        if ((wiw >> 1) == halfIdx) {
-#pragma unroll
-          for (int jl = 0; jl < 8; ++jl) {
-            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
-                         :: "r"(stBase + (uint32_t)(jl * 1024)),
-                            "r"(pk[jl * 4 + 0]), "r"(pk[jl * 4 + 1]),
-                            "r"(pk[jl * 4 + 2]), "r"(pk[jl * 4 + 3]) : "memory");
+        for (int i = 0; i < 64; ++i) accP[i] = 0u;
+        int prevSl = 0;
+        auto stepKs = [&](auto sdTag) {
+          constexpr int SD = decltype(sdTag)::value;
+          const int sl = lrStep % NST;
+          const uint32_t ph = (lrStep / NST) & 1;
+          barWait(lrFull + sl, ph);
+          const uint64_t dA = desc128(aBase0 + (uint32_t)(sl * Lay8_3::LRB));
+          const uint64_t dB = desc128(bBase0 + (uint32_t)(sl * Lay8_3::LRB));
+          wgFence();
+          mmaN256_e8h<SD>(accP, dA, dB);
+          mmaN256_e8h<1>(accP, dA + 2ull, dB + 2ull);
+          mmaN256_e8h<1>(accP, dA + 4ull, dB + 4ull);
+          mmaN256_e8h<1>(accP, dA + 6ull, dB + 6ull);
+          wgCommit();
+          if constexpr (SD == 1) {
+            wgWait<1>();
+            if (wgLead) barArriveAll<CL>(lrEmpty + prevSl, crank);
           }
+          prevSl = sl;
+          ++lrStep;
+        };
+        if (nStepsS > 0) {
+          stepKs(std::integral_constant<int, 0>{});
+          for (int ks = 1; ks < nStepsS; ++ks) stepKs(std::integral_constant<int, 1>{});
+          wgWait<0>();
+          if (wgLead) barArriveAll<CL>(lrEmpty + prevSl, crank);
         }
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-        asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
 
-        const int sl = wStep & 1;
-        const uint32_t ph = (wStep >> 1) & 1;
-        barWait(wFull + sl, ph);
-        const uint64_t dA = desc128(myP_u);
-        const uint64_t dB = desc128(wBase0 + (uint32_t)(sl * Lay8_3::WB));
-        wgFence();
-        mmaN128_e8f<SD>(accOut, dA, dB);
-        mmaN128_e8f<1>(accOut, dA + 2ull, dB + 2ull);
-        mmaN128_e8f<1>(accOut, dA + 4ull, dB + 4ull);
-        mmaN128_e8f<1>(accOut, dA + 6ull, dB + 6ull);
-        wgCommit();
-        wgWait<0>();
-        if (wlead) barArrive(wEmpty + sl);
-        ++wStep;
-      };
-      if (cg == 0) {
-        stepHalf(0, std::integral_constant<int, 0>{});
-        stepHalf(1, std::integral_constant<int, 1>{});
-      } else {
-        stepHalf(0, std::integral_constant<int, 1>{});
-        stepHalf(1, std::integral_constant<int, 1>{});
-      }
-    }
+        uint32_t pk[32];
+        uint32_t tRawInf = 0u, tScMax = 0u;
+#pragma unroll
+        for (int jl = 0; jl < 8; ++jl) {
+          const int b = jl * 8;
+          pk[jl * 4 + 0] = pack4_e4m3_ovf(accP[b + 0], accP[b + 2], sc2, tRawInf, tScMax);
+          pk[jl * 4 + 1] = pack4_e4m3_ovf(accP[b + 4], accP[b + 6], sc2, tRawInf, tScMax);
+          pk[jl * 4 + 2] = pack4_e4m3_ovf(accP[b + 1], accP[b + 3], sc2, tRawInf, tScMax);
+          pk[jl * 4 + 3] = pack4_e4m3_ovf(accP[b + 5], accP[b + 7], sc2, tRawInf, tScMax);
+        }
+        if (validOut) {
+          rawInf |= tRawInf;
+          asm("max.NaN.f16x2 %0, %0, %1;\n" : "+r"(scMax) : "r"(tScMax));
+        }
 
-    const int pr0 = wiw * 16 + g, pr1 = pr0 + 8;
-    const int i0 = iBase + (pr0 & 7), j0 = jBase + (pr0 >> 3);
-    const int i1 = iBase + (pr1 & 7), j1 = jBase + (pr1 >> 3);
-    const bool ok0 = (i0 < p.n && j0 < p.n);
-    const bool ok1 = (i1 < p.n && j1 < p.n);
-    const float n0 = ok0 ? __ldg(p.norm + (size_t)i0 * p.n + j0) : 0.f;
-    const float n1 = ok1 ? __ldg(p.norm + (size_t)i1 * p.n + j1) : 0.f;
-    const float inv0 = 1.f / (p.after ? fmaxf(n0, 1.f) : (1e-3f + n0));
-    const float inv1 = 1.f / (p.after ? fmaxf(n1, 1.f) : (1e-3f + n1));
-    if (ok0) {
-      zs::T* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
+        auto stepHalf = [&](int halfIdx, auto sdTag) {
+          constexpr int SD = decltype(sdTag)::value;
+          if constexpr (SD == 1) { asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory"); }
+          if ((wiw >> 1) == halfIdx) {
 #pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const int col = nb * 8 + tig * 2;
-        const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
-        const float2 cf = zs::up2(cur);
-        float v0 = p.after ? (outScale * accOut[nb * 4 + 0] * inv0 + bv.x) : ((bv.x + outScale * accOut[nb * 4 + 0]) * inv0);
-        float v1 = p.after ? (outScale * accOut[nb * 4 + 1] * inv0 + bv.y) : ((bv.y + outScale * accOut[nb * 4 + 1]) * inv0);
-        const zs::T2 res = zs::pk2(cf.x + v0, cf.y + v1);
-        bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
-        *reinterpret_cast<zs::T2*>(dst + col) = res;
-        if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i0 * p.n + j0) * C + col) = make_float2(v0, v1);
+            for (int jl = 0; jl < 8; ++jl) {
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                           :: "r"(stBase + (uint32_t)(jl * 1024)),
+                              "r"(pk[jl * 4 + 0]), "r"(pk[jl * 4 + 1]),
+                              "r"(pk[jl * 4 + 2]), "r"(pk[jl * 4 + 3]) : "memory");
+            }
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+
+          const int sl = wStep & 1;
+          const uint32_t ph = (wStep >> 1) & 1;
+          barWait(wFull + sl, ph);
+          const uint64_t dA = desc128(myP_u);
+          const uint64_t dB = desc128(wBase0 + (uint32_t)(sl * Lay8_3::WB));
+          wgFence();
+          mmaN128_e8f<SD>(accOut, dA, dB);
+          mmaN128_e8f<1>(accOut, dA + 2ull, dB + 2ull);
+          mmaN128_e8f<1>(accOut, dA + 4ull, dB + 4ull);
+          mmaN128_e8f<1>(accOut, dA + 6ull, dB + 6ull);
+          wgCommit();
+          wgWait<0>();
+          if (wgLead) barArriveAll<CL>(wEmpty + sl, crank);
+          ++wStep;
+        };
+        if (cg == 0) {
+          stepHalf(0, std::integral_constant<int, 0>{});
+          stepHalf(1, std::integral_constant<int, 1>{});
+        } else {
+          stepHalf(0, std::integral_constant<int, 1>{});
+          stepHalf(1, std::integral_constant<int, 1>{});
+        }
+      }
+
+      const int pr0 = wiw * 16 + g, pr1 = pr0 + 8;
+      const int i0 = iBase + (pr0 & 7), j0 = jBase + (pr0 >> 3);
+      const int i1 = iBase + (pr1 & 7), j1 = jBase + (pr1 >> 3);
+      const bool ok0 = validOut && (i0 < p.n && j0 < p.n);
+      const bool ok1 = validOut && (i1 < p.n && j1 < p.n);
+      const float n0 = ok0 ? __ldg(p.norm + (size_t)i0 * p.n + j0) : 0.f;
+      const float n1 = ok1 ? __ldg(p.norm + (size_t)i1 * p.n + j1) : 0.f;
+      const float inv0 = 1.f / (p.after ? fmaxf(n0, 1.f) : (1e-3f + n0));
+      const float inv1 = 1.f / (p.after ? fmaxf(n1, 1.f) : (1e-3f + n1));
+      if (ok0) {
+        zs::T* dst = p.pair + ((size_t)i0 * p.n + j0) * C;
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const int col = nb * 8 + tig * 2;
+          const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
+          const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+          const float2 cf = zs::up2(cur);
+          float v0 = p.after ? (outScale * accOut[nb * 4 + 0] * inv0 + bv.x) : ((bv.x + outScale * accOut[nb * 4 + 0]) * inv0);
+          float v1 = p.after ? (outScale * accOut[nb * 4 + 1] * inv0 + bv.y) : ((bv.y + outScale * accOut[nb * 4 + 1]) * inv0);
+          const zs::T2 res = zs::pk2(cf.x + v0, cf.y + v1);
+          bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
+          *reinterpret_cast<zs::T2*>(dst + col) = res;
+          if constexpr (KEEP) { *reinterpret_cast<float2*>(keep + ((size_t)i0 * p.n + j0) * C + col) = make_float2(v0, v1); }
+        }
+      }
+      if (ok1) {
+        zs::T* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const int col = nb * 8 + tig * 2;
+          const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
+          const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
+          const float2 cf = zs::up2(cur);
+          float v2 = p.after ? (outScale * accOut[nb * 4 + 2] * inv1 + bv.x) : ((bv.x + outScale * accOut[nb * 4 + 2]) * inv1);
+          float v3 = p.after ? (outScale * accOut[nb * 4 + 3] * inv1 + bv.y) : ((bv.y + outScale * accOut[nb * 4 + 3]) * inv1);
+          const zs::T2 res = zs::pk2(cf.x + v2, cf.y + v3);
+          bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
+          *reinterpret_cast<zs::T2*>(dst + col) = res;
+          if constexpr (KEEP) { *reinterpret_cast<float2*>(keep + ((size_t)i1 * p.n + j1) * C + col) = make_float2(v2, v3); }
+        }
       }
     }
-    if (ok1) {
-      zs::T* dst = p.pair + ((size_t)i1 * p.n + j1) * C;
-#pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const int col = nb * 8 + tig * 2;
-        const float2 bv = *reinterpret_cast<const float2*>(sBias + col);
-        const zs::T2 cur = *reinterpret_cast<const zs::T2*>(dst + col);
-        const float2 cf = zs::up2(cur);
-        float v2 = p.after ? (outScale * accOut[nb * 4 + 2] * inv1 + bv.x) : ((bv.x + outScale * accOut[nb * 4 + 2]) * inv1);
-        float v3 = p.after ? (outScale * accOut[nb * 4 + 3] * inv1 + bv.y) : ((bv.y + outScale * accOut[nb * 4 + 3]) * inv1);
-        const zs::T2 res = zs::pk2(cf.x + v2, cf.y + v3);
-        bfOvf |= zs::nonfinite2(*reinterpret_cast<const uint32_t*>(&res));
-        *reinterpret_cast<zs::T2*>(dst + col) = res;
-        if constexpr (KEEP) *reinterpret_cast<float2*>(keep + ((size_t)i1 * p.n + j1) * C + col) = make_float2(v2, v3);
-      }
-    }
+    const __half2 hm = *reinterpret_cast<const __half2*>(&scMax);
+    const float mx = fmaxf(__half2float(hm.x), __half2float(hm.y));
+    if (((rawInf | bfOvf) & 0x80008000u) || !(mx <= 448.f)) atomicExch(p.ovf, 1u);
   }
-  const __half2 hm = *reinterpret_cast<const __half2*>(&scMax);
-  const float mx = fmaxf(__half2float(hm.x), __half2float(hm.y));
-  if (((rawInf | bfOvf) & 0x80008000u) || !(mx <= 448.f)) atomicExch(p.ovf, 1u);
+  if constexpr (CL > 1) {
+    __syncthreads();
+    clusterSync();
+  }
 #else
   if (threadIdx.x == 0) __trap();
 #endif
 }
-__global__ void __launch_bounds__(512) opm8Fused3WgK(const __grid_constant__ Params8 p) { opm8Fused3WgBody<false>(p, nullptr); }
+__global__ void __launch_bounds__(512) opm8Fused3WgK(const __grid_constant__ Params8 p) { opm8Fused3WgBody<false, 1>(p, nullptr); }
+__global__ void AF3_OPM_CL2 __launch_bounds__(512) opm8Fused3WgCl2K(const __grid_constant__ Params8 p) { opm8Fused3WgBody<false, 2>(p, nullptr); }
 // (fable #894) the keeping twin: launched only by an eager pass whose update the later passes add again
 struct Params8Keep { Params8 p; float* keep; };
-__global__ void __launch_bounds__(512) opm8Fused3WgKeepK(const __grid_constant__ Params8Keep q) { opm8Fused3WgBody<true>(q.p, q.keep); }
+__global__ void __launch_bounds__(512) opm8Fused3WgKeepK(const __grid_constant__ Params8Keep q) { opm8Fused3WgBody<true, 1>(q.p, q.keep); }
+__global__ void AF3_OPM_CL2 __launch_bounds__(512) opm8Fused3WgKeepCl2K(const __grid_constant__ Params8Keep q) { opm8Fused3WgBody<true, 2>(q.p, q.keep); }
+#undef AF3_OPM_CL2
 
 inline bool canRun8(bool pair16, int n, int S, int cm, int oCh, int cCh) {
   static const bool hopper = hopperKernels();
@@ -1128,15 +1324,25 @@ inline void run8(const uint8_t* Lcg8, const uint8_t* Rt8, const opmOut90::E8W& w
 
   static LF_TLS bool attr8 = false;
   if (!attr8) {
-    smemAttrNamed(opm8Fused3WgK, (size_t)Lay8_3::SMEM, "opm16Fused90::opm8Fused3WgK");
-    smemAttrNamed(opm8Fused3WgKeepK, (size_t)Lay8_3::SMEM, "opm16Fused90::opm8Fused3WgKeepK");
+    smemAttrNamed(opm8Fused3WgK,        (size_t)Lay8_3::SMEM, "opm16Fused90::opm8Fused3WgK");
+    smemAttrNamed(opm8Fused3WgCl2K,     (size_t)Lay8_3::SMEM, "opm16Fused90::opm8Fused3WgCl2K");
+    smemAttrNamed(opm8Fused3WgKeepK,    (size_t)Lay8_3::SMEM, "opm16Fused90::opm8Fused3WgKeepK");
+    smemAttrNamed(opm8Fused3WgKeepCl2K, (size_t)Lay8_3::SMEM, "opm16Fused90::opm8Fused3WgKeepCl2K");
     attr8 = true;
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const int grid = std::min(sms, p.tiles);
+  const int cl = opmClusterMode(p.tiles, sms);
+  const int clTotal = totalClTilesHost(cl, p.tilesI, p.tilesJ);
+  const int grid = std::min(sms / cl, clTotal) * cl;
   fl90::PV_HACC_USED = true;
-  if (keep) { const Params8Keep q{p, keep}; opm8Fused3WgKeepK<<<dim3((unsigned)grid), dim3(512), Lay8_3::SMEM, STREAM>>>(q); }
-  else opm8Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay8_3::SMEM, STREAM>>>(p);
+  if (keep) {
+    const Params8Keep q{p, keep};
+    if (cl == 2) opm8Fused3WgKeepCl2K<<<dim3((unsigned)grid), dim3(512), Lay8_3::SMEM, STREAM>>>(q);
+    else         opm8Fused3WgKeepK<<<dim3((unsigned)grid), dim3(512), Lay8_3::SMEM, STREAM>>>(q);
+  } else {
+    if (cl == 2) opm8Fused3WgCl2K<<<dim3((unsigned)grid), dim3(512), Lay8_3::SMEM, STREAM>>>(p);
+    else         opm8Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay8_3::SMEM, STREAM>>>(p);
+  }
   CK(cudaGetLastError());
 }
 }  // namespace opm16Fused90

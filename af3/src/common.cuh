@@ -466,6 +466,223 @@ inline void kv8pPadFill(uint8_t* buf, int n, int T) {
         reinterpret_cast<uint32_t*>(buf + (size_t)16384 * ((size_t)h * RT + RT - (size_t)T)), words, 0x01010101u * (uint32_t)(fill & 255));
 }
 inline bool biasTEnv() { static const bool v = !(getenv("AF3_BIAST") && !atoi(getenv("AF3_BIAST"))); return v; }   // (#333, default on)
+
+// Hopper LM64 (1-tile BK=64 32-token landmark-background sparse TriAttn) shared state & fused producer emitters.
+inline LF_TLS bool SPARSE_PASS = false;
+inline LF_TLS unsigned SPARSE_CALLS = 0;
+inline LF_TLS unsigned SPARSE_LM64_CALLS = 0;
+inline LF_TLS unsigned SPARSE_PLAIN_CALLS = 0;
+inline LF_TLS unsigned SPARSE_DENSE_CALLS = 0;
+inline int spModeEnv() { static const int v = getenv("AF3_FL_SP_MODE") ? atoi(getenv("AF3_FL_SP_MODE")) : 0; return v; }
+inline int spMinNEnv() { static const int v = getenv("AF3_FL_SP_MINN") ? atoi(getenv("AF3_FL_SP_MINN")) : 769; return v; }
+inline int spLm64Env() { static const int v = getenv("AF3_FL_LM64") ? atoi(getenv("AF3_FL_LM64")) : 0; return v; }
+// AF3_FL_LM64_FUSE: -1/2=smart auto (16a2 fused + 8a2 coalesced vLin fused+micro-transpose),
+// 0=standalone both, 1=fused both, 3=16a2 fused + 8a2 standalone optimized uint4 pooler.
+inline int spLm64FuseEnv() { static const int v = getenv("AF3_FL_LM64_FUSE") ? atoi(getenv("AF3_FL_LM64_FUSE")) : -1; return v; }
+inline bool spLm64Fuse16() { const int v = spLm64FuseEnv(); return v != 0; }
+inline bool spLm64Fuse8()  { const int v = spLm64FuseEnv(); return v != 0 && v != 3; }
+inline int spLm64Gen16Env() { static const int v = getenv("AF3_FL_LM64_GEN16") ? atoi(getenv("AF3_FL_LM64_GEN16")) : 1; return v; }
+inline int spLm64AlphaEnv() { static const int v = getenv("AF3_FL_LM64_ALPHA") ? atoi(getenv("AF3_FL_LM64_ALPHA")) : 50; return v; }
+inline LF_TLS const uint8_t* LM64_KV_BUF = nullptr;
+inline LF_TLS int LM64_KV_L = 0;
+
+inline uint8_t* lm64Scratch(int slot, size_t bytes) {
+  static LF_TLS uint8_t* ptr[2] = { nullptr, nullptr };
+  static LF_TLS size_t cap[2] = { 0, 0 };
+  if (bytes > cap[slot]) {
+    if (ptr[slot]) CK(cudaFree(ptr[slot]));
+    size_t alloc = (bytes + 65535u) & ~size_t(65535u);
+    CK(cudaMalloc(&ptr[slot], alloc));
+    CK(cudaMemset(ptr[slot], 0, alloc));
+    cap[slot] = alloc;
+  }
+  return ptr[slot];
+}
+
+inline void lm64PadZero(uint8_t* buf, int n) {
+  if ((n & 3) == 0) return;
+  const size_t rg4 = (size_t)(kv8pRows(n) >> 2);
+  for (int h = 0; h < 4; ++h)
+    CK(cudaMemsetAsync(buf + ((size_t)h * rg4 + rg4 - 1u) * 16384u, 0, 16384u, STREAM));
+}
+
+// Fused K8 32-token sub-tile landmark emitter from warpgroup SMEM Ys [4h][64 keys][32B SW32] -> lmKvDst [4h][rg4][16KB].
+// Runs overlapped with TMA store of Ys; uses exact __hadd2 accumulation (max 16*448=7168 << 65504), coalesced 64B warp stores.
+__device__ __forceinline__ void lm64EmitK8(
+    const uint8_t* __restrict__ Ys, uint8_t* __restrict__ lmKvDst,
+    int row, int t, int L, int rg4, int T, int tw) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  if (row >= L) return;
+  const int h     = tw >> 5;
+  const int lane  = tw & 31;
+  const int dQuad = lane & 7;
+  const int d4    = dQuad << 2;
+  const int halfK = (lane >> 3) & 1;
+  const int split = (lane >> 4) & 1;
+  const int s     = (t << 1) | halfK;
+  const int kStart = s * 32;
+  const int cnt   = (kStart >= L) ? 0 : ((kStart + 32 <= L) ? 32 : (L - kStart));
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  if (cnt > 0) {
+    const uint8_t* srcH = Ys + (size_t)h * 2048u;
+    const int kLo = (halfK << 5) + (split << 4);
+    const int kLim = (halfK << 5) + cnt;
+    const int kHi = (kLo + 16 < kLim) ? (kLo + 16) : kLim;
+    __half2 h01Acc = __floats2half2_rn(0.f, 0.f);
+    __half2 h23Acc = __floats2half2_rn(0.f, 0.f);
+    for (int ks = kLo; ks < kHi; ++ks) {
+      const uint32_t e4 = *reinterpret_cast<const uint32_t*>(srcH + ks * 32 + (d4 ^ (((ks >> 2) & 1) << 4)));
+      uint32_t h01, h23;
+      asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n"
+          : "=r"(h01), "=r"(h23) : "r"(e4));
+      h01Acc = __hadd2(h01Acc, *reinterpret_cast<const __half2*>(&h01));
+      h23Acc = __hadd2(h23Acc, *reinterpret_cast<const __half2*>(&h23));
+    }
+    const float2 f01 = __half22float2(h01Acc);
+    const float2 f23 = __half22float2(h23Acc);
+    a0 = f01.x; a1 = f01.y; a2 = f23.x; a3 = f23.y;
+  }
+  a0 += __shfl_xor_sync(0xffffffffu, a0, 16);
+  a1 += __shfl_xor_sync(0xffffffffu, a1, 16);
+  a2 += __shfl_xor_sync(0xffffffffu, a2, 16);
+  a3 += __shfl_xor_sync(0xffffffffu, a3, 16);
+  if (split == 0) {
+    uint8_t* dstRow = lmKvDst + ((size_t)h * (size_t)rg4 + (size_t)(row >> 2)) * 16384u + (size_t)(row & 3) * 2048u;
+    const int dstKOff = s * 32 + (d4 ^ (((s >> 2) & 1) << 4));
+    if (cnt <= 0) {
+      *reinterpret_cast<uint32_t*>(dstRow + dstKOff) = 0u;
+    } else {
+      const float inv = 1.f / (float)cnt;
+      uint16_t o01, o23;
+      asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(o01) : "f"(a0 * inv), "f"(a1 * inv));
+      asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(o23) : "f"(a2 * inv), "f"(a3 * inv));
+      *reinterpret_cast<uint32_t*>(dstRow + dstKOff) = (uint32_t)o01 | ((uint32_t)o23 << 16);
+    }
+    if (t == T - 1 && halfK == 0) {
+      for (int sp = 2 * T; sp < 64; ++sp) {
+        *reinterpret_cast<uint32_t*>(dstRow + sp * 32 + (d4 ^ (((sp >> 2) & 1) << 4))) = 0u;
+      }
+    }
+  }
+#else
+  (void)Ys; (void)lmKvDst; (void)row; (void)t; (void)L; (void)rg4; (void)T; (void)tw;
+#endif
+}
+
+// Fused V8T 32-token sub-tile landmark emitter from warpgroup SMEM Ys [128 ch][64B SW64]
+// -> coalesced linear staging vLin [L4][64 sub-tiles][128 ch] placed at lmKvDst + 4*rg4*16384.
+// Each warp emits 32 contiguous bytes (1 L2 sector, zero scattered 1-byte stores); lm64TransposeV8TK
+// packs into kv8p V8T with 512B-coalesced uint4 stores right before streamRows8_4x4.
+__device__ __forceinline__ void lm64EmitV8T(
+    const uint8_t* __restrict__ Ys, uint8_t* __restrict__ lmKvDst,
+    int row, int t, int L, int rg4, int T, int tw) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  (void)T;
+  if (row >= L) return;
+  const int d = tw & 31;
+  const int sw = (d >> 1) & 3;
+  const uint8_t* srcV = Ys + (size_t)tw * 64u;
+  uint8_t* vLinRow = lmKvDst + (size_t)4 * (size_t)rg4 * 16384u + (size_t)row * 8192u + (size_t)tw;
+  auto cvtSumU32E4 = [](uint32_t w) __attribute__((always_inline)) -> __half2 {
+    uint32_t h01, h23;
+    asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n"
+        : "=r"(h01), "=r"(h23) : "r"(w));
+    return __hadd2(*reinterpret_cast<const __half2*>(&h01), *reinterpret_cast<const __half2*>(&h23));
+  };
+#pragma unroll
+  for (int halfK = 0; halfK < 2; ++halfK) {
+    const int s = (t << 1) | halfK;
+    const int kStart = s * 32;
+    const int cnt = (kStart >= L) ? 0 : ((kStart + 32 <= L) ? 32 : (L - kStart));
+    uint8_t outByte = 0u;
+    if (cnt == 32) {
+      const uint4 v0 = *reinterpret_cast<const uint4*>(srcV + (((halfK * 2 + 0) ^ sw) << 4));
+      const uint4 v1 = *reinterpret_cast<const uint4*>(srcV + (((halfK * 2 + 1) ^ sw) << 4));
+      const __half2 acc = __hadd2(
+          __hadd2(__hadd2(cvtSumU32E4(v0.x), cvtSumU32E4(v0.y)),
+                  __hadd2(cvtSumU32E4(v0.z), cvtSumU32E4(v0.w))),
+          __hadd2(__hadd2(cvtSumU32E4(v1.x), cvtSumU32E4(v1.y)),
+                  __hadd2(cvtSumU32E4(v1.z), cvtSumU32E4(v1.w))));
+      const float2 f = __half22float2(acc);
+      uint16_t o2;
+      asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(o2) : "f"(0.f), "f"((f.x + f.y) * 0.03125f));
+      outByte = (uint8_t)(o2 & 0xffu);
+    } else if (cnt > 0) {
+      float sum = 0.f;
+      const int k0 = halfK << 5;
+      for (int k = 0; k < cnt; ++k) {
+        const int ks = k0 + k;
+        const int colS = (((ks >> 4) ^ sw) << 4) | (((ks & 7) << 1) | ((ks >> 3) & 1));
+        uint32_t h2;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)srcV[colS]));
+        sum += __low2float(*reinterpret_cast<const __half2*>(&h2));
+      }
+      uint16_t o2;
+      asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(o2) : "f"(0.f), "f"(sum / (float)cnt));
+      outByte = (uint8_t)(o2 & 0xffu);
+    }
+    vLinRow[(size_t)s * 128u] = outByte;
+  }
+#else
+  (void)Ys; (void)lmKvDst; (void)row; (void)t; (void)L; (void)rg4; (void)T; (void)tw;
+#endif
+}
+inline LF_TLS const uint8_t* LM64_BLK32K_BUF = nullptr;
+inline LF_TLS int LM64_BLK32K_L = 0;
+
+inline void lm64Blk32kPadZero(uint8_t* buf, int n) {
+  if ((n & 7) == 0) return;
+  const int nBase = n & ~3;
+  const int nEnd  = (n + 7) & ~7;
+  // Zero any partial final 4-slice group + trailing P8 partner group [nBase .. nEnd-1] x 32768 B.
+  CK(cudaMemsetAsync(buf + (size_t)nBase * 32768u, 0, (size_t)(nEnd - nBase) * 32768u, STREAM));
+}
+
+// Fused Blk32K (16a2 FP16 K/V) 32-token sub-tile landmark emitter from warpgroup SMEM Ys [4h][64 keys][32 half SW64]
+// -> linear unswizzled global lmBlkDst [L4][8 (4 rows x K/V)][64 sub-tiles][32 half] (TMA SWIZZLE_64B re-swizzles on load).
+__device__ __forceinline__ void lm64EmitBlk32K(
+    const uint8_t* __restrict__ Ys, uint8_t* __restrict__ lmBlkDst,
+    int row, int t, int L, int T, int isV, int tw) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  if (row >= L) return;
+  const int h      = tw >> 5;
+  const int lane   = tw & 31;
+  const int dPair  = lane & 15;
+  const int halfK  = (lane >> 4) & 1;
+  const int cChunk = dPair >> 2;
+  const int cIn    = (dPair & 3) << 2;
+  const int s      = (t << 1) | halfK;
+  const int kStart = s * 32;
+  const int cnt    = (kStart >= L) ? 0 : ((kStart + 32 <= L) ? 32 : (L - kStart));
+  uint8_t* dstSlab = lmBlkDst + (size_t)((row & ~3) + h) * 32768u + (size_t)(2 * (row & 3) + isV) * 4096u;
+  if (cnt <= 0) {
+    *reinterpret_cast<uint32_t*>(dstSlab + (size_t)s * 64u + (size_t)dPair * 4u) = 0u;
+  } else {
+    const uint8_t* srcH = Ys + (size_t)h * 4096u;
+    float a0 = 0.f, a1 = 0.f;
+    const int k0 = halfK << 5;
+    for (int k = 0; k < cnt; ++k) {
+      const int ks = k0 + k;
+      const uint32_t srcOff = (uint32_t)ks * 64u + (((uint32_t)cChunk ^ (((uint32_t)ks >> 1) & 3u)) << 4) + (uint32_t)cIn;
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(srcH + srcOff);
+      const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
+      a0 += f.x; a1 += f.y;
+    }
+    const float inv = 1.f / (float)cnt;
+    const __half2 outH = __floats2half2_rn(a0 * inv, a1 * inv);
+    *reinterpret_cast<uint32_t*>(dstSlab + (size_t)s * 64u + (size_t)dPair * 4u) = *reinterpret_cast<const uint32_t*>(&outH);
+  }
+  if (t == T - 1 && halfK == 0) {
+    for (int sp = 2 * T; sp < 64; ++sp) {
+      *reinterpret_cast<uint32_t*>(dstSlab + (size_t)sp * 64u + (size_t)dPair * 4u) = 0u;
+    }
+  }
+#else
+  (void)Ys; (void)lmBlkDst; (void)row; (void)t; (void)L; (void)T; (void)isV; (void)tw;
+#endif
+}
+
+
 inline bool v8onlyEnv() { static const bool v = !(getenv("AF3_V8ONLY") && !atoi(getenv("AF3_V8ONLY"))); return v; }   // (default on: SXM 600 -31ms, 1000 -84ms, 1400 -194ms)
 // (the producers' window: the default dispatch of the 8-bit flash kernels that read V^T - 4x4 at AF3_PV8 >= 3, non-solo 4x2 at >= 5;
 // ChatGPT's map: 641..768 bypass streamRows8, 897..960 run ODD_SOLO)

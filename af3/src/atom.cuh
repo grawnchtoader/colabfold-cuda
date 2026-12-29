@@ -246,6 +246,19 @@ inline bool atomAttE8_16a2LateEnv() {
   return on;
 }
 inline bool atomAttE8_16a2On() { return atomAttE8_16a2Env() && !lfmath::DIFF_LATE_1A; }
+// Row-max-relative E4M3 atom pair logits pl8 (33.6 MB @ L=1400, fits 100% in 50 MB L2 vs 67.2 MB plH).
+// Stored in unused [3*per, 4*per) slice of bc.pairLogits (0 extra VRAM), coexisting with plH for late-sigma FP16.
+// AF3_ATOM_PL8=0: revert to plH for A/B.
+inline bool atomPl8Env() {
+  static const bool on = !(getenv("AF3_ATOM_PL8") && !atoi(getenv("AF3_ATOM_PL8")));
+  return on;
+}
+// FP16 PV accumulator (wgmma.m64n64k32.f16.e4m3.e4m3, 16 accum regs vs 32) in atomAttentionWg90E8K (8a2).
+// Uses kP=16.f (0x4c004c00u) for 90x FP16 headroom and LF_FL_PVOVF overflow guard. AF3_ATOM_PV_HACC=0: FP32 PV.
+inline bool atomPvHaccEnv() {
+  static const bool on = !(getenv("AF3_ATOM_PV_HACC") && !atoi(getenv("AF3_ATOM_PV_HACC")));
+  return on;
+}
 inline std::map<const half*, const float*>& atomQBiasByWq() {
   static LF_TLS std::map<const half*, const float*> m;
   static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { m.clear(); }), true);
@@ -855,6 +868,7 @@ struct ParamsE8 {
   CUtensorMap mKv8;       // uint8_t [256][live rows][samples], box [64][128][1], 64-byte swizzle
   const uint8_t* qg8;     // [qRows][256] uint8_t: [0..127]=Q e4m3 pre-folded, [128..255]=Gate #815 u8 sigmoid
   const half* plH;        // [subsets][4][32][128] half
+  const uint8_t* pl8;     // [subsets][4][32][128] row-max-relative E4M3 uint2-packed (8 LDG.64/thr, 0-spill)
   half* out;
   int subsets, kBase, kLo, kHi; float outScale;
   int pfGate;
@@ -912,10 +926,28 @@ __device__ __forceinline__ void mmaPV64E8(float* d, const uint32_t* a, uint64_t 
                  "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b), "n"(SD));
 }
+template <int SD>
+__device__ __forceinline__ void mmaPV64E8H(uint32_t* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, "
+               "{%16,%17,%18,%19}, %20, %21, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+                 "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b), "n"(SD));
+}
+__device__ __forceinline__ void loadAtomPl8(const uint8_t* __restrict__ pl8, int ss, int h, int wiw, int lane, uint32_t* sh) {
+  const uint2* pl8_2 = reinterpret_cast<const uint2*>(pl8) + (((size_t)ss * 4 + h) * 16 + (wiw & 1) * 8) * 32 + lane;
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    const uint2 u = __ldg(pl8_2 + t * 32);
+    unpackE8H2Pair(u.x, sh[4 * t + 0], sh[4 * t + 1]);
+    unpackE8H2Pair(u.y, sh[4 * t + 2], sh[4 * t + 3]);
+  }
+}
 // Native SM90 FP8 atom attention (AF3_ATOM_E8, 8a2 --approx=2 multi-wave): reads 256 B/atom qg8 + 256 B/atom kv8,
 // runs 2x m64n128k32.f16.e4m3.e4m3 QK, transposes 8 KiB sV8 (SW64B) -> sVT8 (SW128B+PERM16),
 // runs 4x m64n64k32.f32.e4m3.e4m3 PV, decodes #815 u8 gate with 0 MUFU.TANH. 24,640 B SMEM.
-template <int LB = 6, bool ORD0 = true>
+template <int LB = 6, bool ORD0 = true, bool PL8 = false, bool PVH = false>
 __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_constant__ ParamsE8 p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -936,9 +968,13 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_con
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   uint32_t sh[32];
-  const uint2* pl2 = reinterpret_cast<const uint2*>(p.plH) + (((size_t)ss * 4 + h) * 32 + (wiw & 1) * 16) * 32 + lane;
+  if constexpr (PL8) {
+    loadAtomPl8(p.pl8, ss, h, wiw, lane, sh);
+  } else {
+    const uint2* pl2 = reinterpret_cast<const uint2*>(p.plH) + (((size_t)ss * 4 + h) * 32 + (wiw & 1) * 16) * 32 + lane;
 #pragma unroll
-  for (int nt = 0; nt < 16; ++nt) { const uint2 u = __ldg(pl2 + nt * 32); sh[2 * nt] = u.x; sh[2 * nt + 1] = u.y; }
+    for (int nt = 0; nt < 16; ++nt) { const uint2 u = __ldg(pl2 + nt * 32); sh[2 * nt] = u.x; sh[2 * nt + 1] = u.y; }
+  }
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
@@ -984,7 +1020,7 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_con
   m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 2));
   m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 2));
   const uint32_t mh0 = pack2(m0, m0), mh1 = pack2(m1, m1);
-  constexpr uint32_t k256 = 0x5c005c00u; // (256.f, 256.f) in f16
+  constexpr uint32_t kP = PVH ? 0x4c004c00u : 0x5c005c00u; // (16.f,16.f) for FP16 PV accum (90x headroom); (256.f,256.f) for FP32 PV
   float l0 = 0.f, l1 = 0.f;
   uint32_t pa8[4][4];
   auto addE8 = [&](uint16_t e, float& acc) __attribute__((always_inline)) {
@@ -993,20 +1029,20 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_con
   };
 #pragma unroll
   for (int t = 0; t < 4; ++t) {
-    uint16_t e0 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 0], mh0)), k256));
-    uint16_t e2 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 2], mh0)), k256));
+    uint16_t e0 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 0], mh0)), kP));
+    uint16_t e2 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 2], mh0)), kP));
     pa8[t][0] = (uint32_t)e0 | ((uint32_t)e2 << 16);
     addE8(e0, l0); addE8(e2, l0);
-    e0 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 4], mh0)), k256));
-    e2 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 6], mh0)), k256));
+    e0 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 4], mh0)), kP));
+    e2 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 6], mh0)), kP));
     pa8[t][2] = (uint32_t)e0 | ((uint32_t)e2 << 16);
     addE8(e0, l0); addE8(e2, l0);
-    uint16_t e1 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 1], mh1)), k256));
-    uint16_t e3 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 3], mh1)), k256));
+    uint16_t e1 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 1], mh1)), kP));
+    uint16_t e3 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 3], mh1)), kP));
     pa8[t][1] = (uint32_t)e1 | ((uint32_t)e3 << 16);
     addE8(e1, l1); addE8(e3, l1);
-    e1 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 5], mh1)), k256));
-    e3 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 7], mh1)), k256));
+    e1 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 5], mh1)), kP));
+    e3 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 7], mh1)), kP));
     pa8[t][3] = (uint32_t)e1 | ((uint32_t)e3 << 16);
     addE8(e1, l1); addE8(e3, l1);
   }
@@ -1040,37 +1076,74 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_con
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   const uint32_t uVT = su(sVT8);
-  float o[32];
-  wgFence();
-  mmaPV64E8<0>(o, pa8[0], desc128(uVT + 0));
-  mmaPV64E8<1>(o, pa8[1], desc128(uVT + 32));
-  mmaPV64E8<1>(o, pa8[2], desc128(uVT + 64));
-  mmaPV64E8<1>(o, pa8[3], desc128(uVT + 96));
-  wgCommit();
-  uint16_t ga8[4], gb8[4];
-  const uint8_t* grow = p.qg8 + (size_t)i0 * 256 + 128 + h * 32 + tig * 2;
-#pragma unroll
-  for (int et = 0; et < 4; ++et) {
-    ga8[et] = __ldg(reinterpret_cast<const uint16_t*>(grow + et * 8));
-    gb8[et] = __ldg(reinterpret_cast<const uint16_t*>(grow + 8 * 256 + et * 8));
-  }
-  l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
-  l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-  const float inv0 = fdividef(p.outScale, l0);
-  const float inv1 = fdividef(p.outScale, l1);
-  wgWait0();
-#pragma unroll
-  for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));
   const bool topH = (wiw < 2);
   uint32_t lo[4], hi[4];
   uint32_t ovfBits = 0u;
+  if constexpr (PVH) {
+    uint32_t oh[16] = {};
 #pragma unroll
-  for (int et = 0; et < 4; ++et) {
-    const float x0 = topH ? o[4 * et] : o[16 + 4 * et], x1 = topH ? o[4 * et + 1] : o[16 + 4 * et + 1];
-    const float y0 = topH ? o[4 * et + 2] : o[16 + 4 * et + 2], y1 = topH ? o[4 * et + 3] : o[16 + 4 * et + 3];
-    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(lo[et]) : "r"(pack2(x0 * inv0, x1 * inv0)), "r"(decGate2(ga8[et])));
-    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hi[et]) : "r"(pack2(y0 * inv1, y1 * inv1)), "r"(decGate2(gb8[et])));
-    ovfBits |= (((lo[et] & 0x7c007c00u) + 0x04000400u) | ((hi[et] & 0x7c007c00u) + 0x04000400u));
+    for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(oh[i]));
+    wgFence();
+    mmaPV64E8H<0>(oh, pa8[0], desc128(uVT + 0));
+    mmaPV64E8H<1>(oh, pa8[1], desc128(uVT + 32));
+    mmaPV64E8H<1>(oh, pa8[2], desc128(uVT + 64));
+    mmaPV64E8H<1>(oh, pa8[3], desc128(uVT + 96));
+    wgCommit();
+    uint16_t ga8[4], gb8[4];
+    const uint8_t* grow = p.qg8 + (size_t)i0 * 256 + 128 + h * 32 + tig * 2;
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      ga8[et] = __ldg(reinterpret_cast<const uint16_t*>(grow + et * 8));
+      gb8[et] = __ldg(reinterpret_cast<const uint16_t*>(grow + 8 * 256 + et * 8));
+    }
+    l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+    l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    const float inv0 = fdividef(p.outScale, l0);
+    const float inv1 = fdividef(p.outScale, l1);
+    wgWait0();
+#pragma unroll
+    for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(oh[i]));
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      const uint32_t ux = topH ? oh[2 * et] : oh[8 + 2 * et];
+      const uint32_t uy = topH ? oh[2 * et + 1] : oh[8 + 2 * et + 1];
+      ovfBits |= ((ux & 0x7c007c00u) + 0x04000400u) | ((uy & 0x7c007c00u) + 0x04000400u);
+      const float2 fx = __half22float2(toH2(ux));
+      const float2 fy = __half22float2(toH2(uy));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(lo[et]) : "r"(pack2(fx.x * inv0, fx.y * inv0)), "r"(decGate2(ga8[et])));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hi[et]) : "r"(pack2(fy.x * inv1, fy.y * inv1)), "r"(decGate2(gb8[et])));
+      ovfBits |= (((lo[et] & 0x7c007c00u) + 0x04000400u) | ((hi[et] & 0x7c007c00u) + 0x04000400u));
+    }
+  } else {
+    float o[32];
+    wgFence();
+    mmaPV64E8<0>(o, pa8[0], desc128(uVT + 0));
+    mmaPV64E8<1>(o, pa8[1], desc128(uVT + 32));
+    mmaPV64E8<1>(o, pa8[2], desc128(uVT + 64));
+    mmaPV64E8<1>(o, pa8[3], desc128(uVT + 96));
+    wgCommit();
+    uint16_t ga8[4], gb8[4];
+    const uint8_t* grow = p.qg8 + (size_t)i0 * 256 + 128 + h * 32 + tig * 2;
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      ga8[et] = __ldg(reinterpret_cast<const uint16_t*>(grow + et * 8));
+      gb8[et] = __ldg(reinterpret_cast<const uint16_t*>(grow + 8 * 256 + et * 8));
+    }
+    l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+    l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    const float inv0 = fdividef(p.outScale, l0);
+    const float inv1 = fdividef(p.outScale, l1);
+    wgWait0();
+#pragma unroll
+    for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      const float x0 = topH ? o[4 * et] : o[16 + 4 * et], x1 = topH ? o[4 * et + 1] : o[16 + 4 * et + 1];
+      const float y0 = topH ? o[4 * et + 2] : o[16 + 4 * et + 2], y1 = topH ? o[4 * et + 3] : o[16 + 4 * et + 3];
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(lo[et]) : "r"(pack2(x0 * inv0, x1 * inv0)), "r"(decGate2(ga8[et])));
+      asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hi[et]) : "r"(pack2(y0 * inv1, y1 * inv1)), "r"(decGate2(gb8[et])));
+      ovfBits |= (((lo[et] & 0x7c007c00u) + 0x04000400u) | ((hi[et] & 0x7c007c00u) + 0x04000400u));
+    }
   }
 #ifdef LF_FL90
   if ((ovfBits & 0x80008000u) != 0u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
@@ -1111,7 +1184,7 @@ __device__ __forceinline__ void decode8to16Tile(const uint8_t* __restrict__ src8
 // decodes Q in registers and K/V into shared 16 KiB sBuf16 (SW128B, V decode overlapped behind softmax),
 // runs 100% FP16/FP32 WGMMA math (4x m64n128k16.f16 QK, 8x m64n64k16.f16 PV) + branchless #815 u8 gate decode (0 MUFU.TANH),
 // guarded by LF_FL_PVOVF on oh[] and gated outputs. 32,832 B SMEM, REG:80, 6 CTAs/SM.
-template <int LB = 6, bool ORD0 = true>
+template <int LB = 6, bool ORD0 = true, bool PL8 = false>
 __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8Dec16K(const __grid_constant__ ParamsE8 p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1132,9 +1205,13 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8Dec16K(const __gri
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   uint32_t sh[32];
-  const uint2* pl2 = reinterpret_cast<const uint2*>(p.plH) + (((size_t)ss * 4 + h) * 32 + (wiw & 1) * 16) * 32 + lane;
+  if constexpr (PL8) {
+    loadAtomPl8(p.pl8, ss, h, wiw, lane, sh);
+  } else {
+    const uint2* pl2 = reinterpret_cast<const uint2*>(p.plH) + (((size_t)ss * 4 + h) * 32 + (wiw & 1) * 16) * 32 + lane;
 #pragma unroll
-  for (int nt = 0; nt < 16; ++nt) { const uint2 u = __ldg(pl2 + nt * 32); sh[2 * nt] = u.x; sh[2 * nt + 1] = u.y; }
+    for (int nt = 0; nt < 16; ++nt) { const uint2 u = __ldg(pl2 + nt * 32); sh[2 * nt] = u.x; sh[2 * nt + 1] = u.y; }
+  }
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
@@ -2351,26 +2428,61 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           wp8.mKv8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<uint8_t*>(kvAtomAll),
                                 {256, (uint64_t)wgPlan.rows, (uint64_t)NS},
                                 {256, (uint64_t)q1 * 256}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+          const bool usePl8 = atomPl8Env() && hopperKernels();
+          const bool usePvHacc = atomPvHaccEnv();
           wp8.qg8 = reinterpret_cast<const uint8_t*>(qg);
-          wp8.plH = plH; wp8.out = (half*)gathered;
+          wp8.plH = plH;
+          wp8.pl8 = usePl8 ? (reinterpret_cast<const uint8_t*>(bc.pairLogits) + 3 * fullPer +
+                              (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys) : nullptr;
+          wp8.out = (half*)gathered;
           wp8.subsets = subs; wp8.kBase = wgPlan.kBase; wp8.kLo = wgPlan.kLo; wp8.kHi = wgPlan.kHi;
           wp8.outScale = outScale;
           static const bool wgPfEnv = !(getenv("AF3_ATOM_WG_PF") && !atoi(getenv("AF3_ATOM_WG_PF")));
           wp8.pfGate = wgPfEnv ? 1 : 0;
           fl90::PV_HACC_USED = true;
           if (!fp8TriHopper()) {
-            if (wgUseOrd0)
-              pdlLaunch(atomwg::atomAttentionWg90E8Dec16K<6, true>,
-                        dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(32768 + 64), wp8);
+            if (usePl8) {
+              if (wgUseOrd0)
+                pdlLaunch(atomwg::atomAttentionWg90E8Dec16K<6, true, true>,
+                          dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(32768 + 64), wp8);
+              else
+                pdlLaunch(atomwg::atomAttentionWg90E8Dec16K<6, false, true>,
+                          dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(32768 + 64), wp8);
+            } else {
+              if (wgUseOrd0)
+                pdlLaunch(atomwg::atomAttentionWg90E8Dec16K<6, true, false>,
+                          dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(32768 + 64), wp8);
+              else
+                pdlLaunch(atomwg::atomAttentionWg90E8Dec16K<6, false, false>,
+                          dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(32768 + 64), wp8);
+            }
+          } else if (wgUseOrd0) {
+            if (usePl8 && usePvHacc)
+              pdlLaunch(atomwg::atomAttentionWg90E8K<7, true, true, true>,
+                        dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(24576 + 64), wp8);
+            else if (usePl8)
+              pdlLaunch(atomwg::atomAttentionWg90E8K<6, true, true, false>,
+                        dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(24576 + 64), wp8);
+            else if (usePvHacc)
+              pdlLaunch(atomwg::atomAttentionWg90E8K<7, true, false, true>,
+                        dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(24576 + 64), wp8);
             else
-              pdlLaunch(atomwg::atomAttentionWg90E8Dec16K<6, false>,
-                        dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(32768 + 64), wp8);
-          } else if (wgUseOrd0)
-            pdlLaunch(atomwg::atomAttentionWg90E8K<6, true>,
-                      dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(24576 + 64), wp8);
-          else
-            pdlLaunch(atomwg::atomAttentionWg90E8K<6, false>,
-                      dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(24576 + 64), wp8);
+              pdlLaunch(atomwg::atomAttentionWg90E8K<6, true, false, false>,
+                        dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(24576 + 64), wp8);
+          } else {
+            if (usePl8 && usePvHacc)
+              pdlLaunch(atomwg::atomAttentionWg90E8K<7, false, true, true>,
+                        dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(24576 + 64), wp8);
+            else if (usePl8)
+              pdlLaunch(atomwg::atomAttentionWg90E8K<6, false, true, false>,
+                        dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(24576 + 64), wp8);
+            else if (usePvHacc)
+              pdlLaunch(atomwg::atomAttentionWg90E8K<7, false, false, true>,
+                        dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(24576 + 64), wp8);
+            else
+              pdlLaunch(atomwg::atomAttentionWg90E8K<6, false, false, false>,
+                        dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(24576 + 64), wp8);
+          }
         } else if (wgPlan.ok) {
           atomwg::Params wp{};
           wp.mKv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, kvAtomAll, {256, (uint64_t)wgPlan.rows, (uint64_t)NS},
@@ -3083,6 +3195,70 @@ __global__ void packAtomPairLogitsMMAK_H2(const float* __restrict__ pl, const fl
   out[idx] = make_uint2(pack2(cl(b0.x + mb(qm0, km.x)), cl(b0.y + mb(qm0, km.y))),
                         pack2(cl(b1.x + mb(qm1, km.x)), cl(b1.y + mb(qm1, km.y))));
 }
+__device__ __forceinline__ uint16_t packAtomPlE4M3x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(b), "f"(a));
+  return r;
+#else
+  (void)a; (void)b; return 0u;
+#endif
+}
+// Row-max-relative OCP E4M3 packer for atom pair logits: 1 warp per (ss, h, warpHalf), exact 128-key row max
+// via 2-step tig shuffle (0 SMEM), uint2-packed (2 nt-tiles x 4 bytes) for 8x LDG.64 + F2FP decode (0-spill).
+__global__ void packAtomPairLogitsMMAK_E8(const float* __restrict__ pl, const float* __restrict__ qMask,
+                                          const float* __restrict__ kMask, uint2* __restrict__ out2,
+                                          int subsets, int heads, bool keyMasked, float shift) {
+  const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = (size_t)subsets * heads * 64;
+  if (tid >= total) return;
+  const int lane = (int)(tid & 31);
+  const int g = lane >> 2, tig = lane & 3;
+  size_t rest = tid >> 5;
+  const int warp = (int)(rest & 1); rest >>= 1;
+  const int h = (int)(rest % (unsigned)heads), ss = (int)(rest / (unsigned)heads);
+  const int r0 = warp * 16 + g, r1 = r0 + 8;
+  const float qm0 = __ldg(qMask + (size_t)ss * 32 + r0);
+  const float qm1 = __ldg(qMask + (size_t)ss * 32 + r1);
+  const float* pl0Base = pl + (((size_t)ss * heads + h) * 32 + r0) * 128;
+  const float* pl1Base = pl + (((size_t)ss * heads + h) * 32 + r1) * 128;
+  const float* kmBase  = kMask + (size_t)ss * 128;
+  auto mb = [&](float qm, float k) {
+    return keyMasked ? -1e9f * ((1.f - qm) + (1.f - k)) : 1e9f * (qm - 1.f) * (k - 1.f);
+  };
+  auto cl = [](float v) {
+    const float x = v * LOG2E;
+    return isfinite(x) ? fmaxf(-30000.f, fminf(30000.f, x)) : -30000.f;
+  };
+  float2 v0[16], v1[16];
+  float mx0 = -30000.f, mx1 = -30000.f;
+#pragma unroll
+  for (int nt = 0; nt < 16; ++nt) {
+    const int nkey = nt * 8 + tig * 2;
+    const float2 b0 = __ldg(reinterpret_cast<const float2*>(pl0Base + nkey));
+    const float2 b1 = __ldg(reinterpret_cast<const float2*>(pl1Base + nkey));
+    const float2 km = __ldg(reinterpret_cast<const float2*>(kmBase + nkey));
+    v0[nt] = make_float2(cl(b0.x + mb(qm0, km.x)), cl(b0.y + mb(qm0, km.y)));
+    v1[nt] = make_float2(cl(b1.x + mb(qm1, km.x)), cl(b1.y + mb(qm1, km.y)));
+    mx0 = fmaxf(mx0, fmaxf(v0[nt].x, v0[nt].y));
+    mx1 = fmaxf(mx1, fmaxf(v1[nt].x, v1[nt].y));
+  }
+  mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+  mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+  mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+  mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+  const float c0 = mx0 - shift, c1 = mx1 - shift;
+  uint2* dst = out2 + (((size_t)ss * heads + h) * 16 + warp * 8) * 32 + lane;
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    const int nt0 = 2 * t, nt1 = 2 * t + 1;
+    const uint32_t w0 = (uint32_t)packAtomPlE4M3x2(v0[nt0].x - c0, v0[nt0].y - c0)
+                      | ((uint32_t)packAtomPlE4M3x2(v1[nt0].x - c1, v1[nt0].y - c1) << 16);
+    const uint32_t w1 = (uint32_t)packAtomPlE4M3x2(v0[nt1].x - c0, v0[nt1].y - c0)
+                      | ((uint32_t)packAtomPlE4M3x2(v1[nt1].x - c1, v1[nt1].y - c1) << 16);
+    dst[t * 32] = make_uint2(w0, w1);
+  }
+}
 inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float* qMask, const float* kMask,
                                   int subsets, int heads, int D, int queries, int keys, bool keyMasked) {
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
@@ -3090,12 +3266,24 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
   float* tmp = scratch<float>("apl.flat", per);
   if (atomAttH2On() && !keyMasked) {
     const bool packIds = atomU4On() && subsets <= 1024;
+    const bool packPl8 = atomPl8Env() && hopperKernels();
     Gather q2k = packIds ? gatherOf("batch.queriesToKeys") : Gather{};
     const size_t copyBytes = per * sizeof(half) + (packIds ? (size_t)subsets * 128 * sizeof(uint16_t) : 0);
+    static const float pl8Shift = getenv("AF3_ATOM_PL8_SHIFT") ? (float)atof(getenv("AF3_ATOM_PL8_SHIFT")) : 2.0f;
     for (float* pl : logits) {
       packAtomPairLogitsMMAK_H2<<<blocks(per / 4), 256, 0, STREAM>>>(
         pl, qMask, kMask, reinterpret_cast<uint2*>(tmp), subsets, heads, keyMasked, q2k.idx, q2k.mask);
+      if (packPl8) {
+        packAtomPairLogitsMMAK_E8<<<blocks((size_t)subsets * heads * 64), 256, 0, STREAM>>>(
+          pl, qMask, kMask, reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(tmp) + 3 * per),
+          subsets, heads, keyMasked, pl8Shift);
+      }
       CK(cudaMemcpyAsync(pl, tmp, copyBytes, cudaMemcpyDeviceToDevice, STREAM));
+      if (packPl8) {
+        CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(pl) + 3 * per,
+                           reinterpret_cast<const uint8_t*>(tmp) + 3 * per,
+                           per, cudaMemcpyDeviceToDevice, STREAM));
+      }
     }
     return;
   }

@@ -980,6 +980,18 @@ static int foldMain(int argc, char** argv) {
     bool msaLateNow = false;
     bool msaLateLogged = false;
     lfmath::TRUNK_COARSE = false;
+    fl90::SPARSE_PASS = false;
+    fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
+    uint32_t lastSpKWord = 0u;
+    if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && hopperKernels()) {
+      (void)fl90::spBufDev();   // pre-capture deterministic scratch
+      if (fl90::spLm64Env() > 0 && t.n <= 2048) {
+        const int r8All = (t.n + 7) & ~7;
+        const int bD0 = (t.n + 63) & ~63;
+        (void)fl90::lm64Scratch(0, (size_t)r8All * 32768u);
+        (void)fl90::lm64Scratch(1, (size_t)4 * 64u * (size_t)bD0 * sizeof(half));
+      }
+    }
     if (GEOM_N != 0 || confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: flush padded operand planes after any prior merged confidence head, even if --toma is now off)
     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
     // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; strictly --approx=3 research via allowReducedWork(), AF3_TRIA_KG=0 off)
@@ -1287,10 +1299,24 @@ static int foldMain(int argc, char** argv) {
         const int tkHiEff = (tkHiRaw > tkLo) ? std::min(tkHiRaw, std::max(0, lastPass + 1 - (11 - tkHiRaw))) : 0;
         const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
         const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
+        const int spMode = fl90::spModeEnv();
+        const bool spEligible = (spMode == 1 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
+                                recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() &&
+                                t.n >= fl90::spMinNEnv() && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
+        const bool spPassesSet = fl90::spPassesSetEnv();
+        const int spPassesCfg = fl90::spPassesEnv();
+        const int kP10 = fl90::spKP10Env();
+        const int spDefHi = (hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3));
+        const int spHiBase = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
+        const int spHi = (kP10 > 0 && spPassesSet && spPassesCfg < 0) ? (lastPass + 1) : spHiBase;
+        const bool wantSpBase = spEligible && !wantTK && (spPassesSet ? (spHi > 0 && pass < spHi)
+                                                                      : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
+        const bool wantSp = wantSpBase || (spEligible && !wantTK && pass == lastPass && kP10 > 0 && (!spPassesSet || spPassesCfg != 0));
         if (pass == 0) {
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
-        } else if (wantC != lfmath::TRUNK_COARSE || wantTK != fl90::TRI_KEY_PASS) {
+          fl90::SPARSE_PASS = wantSp;
+        } else if (wantC != lfmath::TRUNK_COARSE || wantTK != fl90::TRI_KEY_PASS || wantSp != fl90::SPARSE_PASS) {
           if (rollLook && pass >= 2 && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {
             CK(cudaDeviceSynchronize());
             if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
@@ -1298,16 +1324,30 @@ static int foldMain(int argc, char** argv) {
             triP8EndFold(); (void)fl90::pvTrunkOverflowed();
             const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
             startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; goto trunkAgain;
+            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; goto trunkAgain;
           }
           if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
           if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
+          const bool prevSp = fl90::SPARSE_PASS;
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
-          if (!wantC && !wantTK && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
+          fl90::SPARSE_PASS = wantSp;
+          if (!wantC && !wantTK && !wantSp && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
             skipLateGraph = true;
-          } else if (fp8TriHopper() || trunkCoarseWeightsDiffer()) {
+          } else if (fp8TriHopper() || trunkCoarseWeightsDiffer() || (wantSp && !prevSp)) {
             recycledEagerly = false;
+          }
+        }
+        if (fl90::SPARSE_PASS) {
+          const int kEarly = fl90::spKEarlyEnv();
+          const int earlyEnd = fl90::spEarlyEndEnv();
+          int passK = fl90::spKEnv();
+          if (pass == lastPass && kP10 > 0) passK = kP10;
+          else if (kEarly >= 0 && pass <= earlyEnd) passK = kEarly;
+          const uint32_t kWord = 0x80000000u | (uint32_t)(passK > 0 ? passK : 0);
+          if (kWord != lastSpKWord) {
+            fl90::spSetPassK(kWord);
+            lastSpKWord = kWord;
           }
         }
       }
@@ -1378,6 +1418,7 @@ static int foldMain(int argc, char** argv) {
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!trunkGraph && pass == 1 && tci8::measuring()) ||
           (!trunkGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
+          (!trunkGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;
@@ -1425,7 +1466,7 @@ static int foldMain(int argc, char** argv) {
         CK(cudaGraphExecDestroy(trunkGraph)); if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
         triP8EndFold(); (void)fl90::pvTrunkOverflowed();
         if (trunkRedo) startTrunkRedo("the trunk's second pass", 2); else startTrunkRedo("the trunk's first pass", 1);
-        lfmath::TRUNK_COARSE = false; goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; fl90::SPARSE_PASS = false; goto trunkAgain;
       }
       if (rollLook && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {   // (#836: a later pass overflowed)
         CK(cudaDeviceSynchronize());
@@ -1433,7 +1474,7 @@ static int foldMain(int argc, char** argv) {
         triP8EndFold(); (void)fl90::pvTrunkOverflowed();
         const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
         startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-        lfmath::TRUNK_COARSE = false; goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; fl90::SPARSE_PASS = false; goto trunkAgain;
       }
       if (trunkGraphA && !justCaptured) CK(cudaGraphLaunch(trunkGraphA, STREAM));
       CK(cudaGraphLaunch(trunkGraph, STREAM));
@@ -1442,8 +1483,37 @@ static int foldMain(int argc, char** argv) {
     }
     lfmath::TRUNK_COARSE = false;
     fl90::TRI_KEY_PASS = false;
+    fl90::SPARSE_PASS = false;
     if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
       fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
+    }
+    if ((fl90::SPARSE_CALLS || fl90::SPARSE_DENSE_CALLS) && getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) {
+      const int spTr = atoi(getenv("AF3_FL_SP_TRACE"));
+      fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d lm64_cfg=%d fuse=%d gen16=%d k=%d kEarly=%d earlyEnd=%d kP10=%d calls=%u lm64=%u plain_sparse=%u dense=%u\n",
+              t.n, fl90::spModeEnv(), fl90::spLm64Env(), fl90::spLm64FuseEnv(), fl90::spLm64Gen16Env(),
+              fl90::spKEnv(), fl90::spKEarlyEnv(), fl90::spEarlyEndEnv(), fl90::spKP10Env(),
+              fl90::SPARSE_CALLS, fl90::SPARSE_LM64_CALLS, fl90::SPARSE_PLAIN_CALLS, fl90::SPARSE_DENSE_CALLS);
+      if (spTr >= 2 && fl90::SPARSE_CALLS) {
+        uint32_t hSp[16 + 4 * 32] = {};
+        CK(cudaStreamSynchronize(STREAM));
+        CK(cudaMemcpy(hSp, fl90::spBufDev(), sizeof(hSp), cudaMemcpyDeviceToHost));
+        const uint32_t tilesT = hSp[2] <= 32u ? hSp[2] : 32u;
+        unsigned long long popSum = 0;
+        for (uint32_t hh = 0; hh < 4u; ++hh)
+          for (uint32_t qq = 0; qq < tilesT; ++qq)
+            popSum += (unsigned)__builtin_popcount(hSp[16u + hh * 32u + qq]);
+        const double avgKeep = tilesT ? (double)popSum / (4.0 * (double)tilesT) : 0.0;
+        fprintf(stderr, "[FL_SP_MASK] n=%d hdr=%u,%u,%u,%u,%u lm=%u k7=%u avgKeep=%.2f/%u h0q0=%08x h0qL=%08x\n",
+                t.n, hSp[0], hSp[1], hSp[2], hSp[3], hSp[4], hSp[6], (hSp[7] & 0x7fffffffu), avgKeep, tilesT,
+                hSp[16], tilesT ? hSp[16u + tilesT - 1u] : 0u);
+        if (spTr >= 3) {
+          for (uint32_t hh = 0; hh < 4u; ++hh) {
+            fprintf(stderr, "[FL_SP_WORDS] h=%u", hh);
+            for (uint32_t qq = 0; qq < tilesT; ++qq) fprintf(stderr, " %08x", hSp[16u + hh * 32u + qq]);
+            fprintf(stderr, "\n");
+          }
+        }
+      }
     }
     fl90::TRI_KEY_PLAN.ready = false;
     fl90::TRI_KEY_PLAN.fusedReady = false;
@@ -2284,6 +2354,18 @@ static int foldMain(int argc, char** argv) {
       if (useConfP8) triP8BeginConf(true, t.n);
       cudaGraphExec_t confGraph = nullptr;
       bool confGraphFailed = false;
+      static const bool launchFirstOn = !(getenv("AF3_CONF_LAUNCH_FIRST") && !atoi(getenv("AF3_CONF_LAUNCH_FIRST")));
+      int hostPosted = 0;
+      bool scoringJoined = false;
+      auto pumpHost = [&](int upTo) {
+        if (!scoringJoined && scoringStarted.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+          scoringStarted.get();
+          scoringJoined = true;
+        }
+        if (scoringJoined) {
+          while (hostPosted <= upTo) finishSampleHost(hostPosted++);
+        }
+      };
       for (int k = 0; k < (int)cn; ++k) {
         const float* xkSrc = xs.data() + (size_t)k * atoms3;
         float* beta = pinBeta + (size_t)k * nD * 3;
@@ -2332,8 +2414,17 @@ static int foldMain(int argc, char** argv) {
         }
         if (!useConfGraph) releaseConcatCopies();
         memReport("confidence");
-        if (k == 0) scoringStarted.get();
-        finishSampleHost(k);
+        if (launchFirstOn) {
+          pumpHost(k);
+        } else {
+          if (k == 0) scoringStarted.get();
+          finishSampleHost(k);
+        }
+      }
+      fl90::pvOvfArm();
+      if (launchFirstOn) {
+        if (!scoringJoined) { scoringStarted.get(); scoringJoined = true; }
+        while (hostPosted < (int)cn) finishSampleHost(hostPosted++);
       }
       if (confGraph) { CK(cudaGraphExecDestroy(confGraph)); confGraph = nullptr; }
       if (useConfGraph) releaseConcatCopies();
@@ -2483,6 +2574,7 @@ static int foldMain(int argc, char** argv) {
       confMs += ms(s1, clock());
       post(std::move(d), std::move(ck));
     }
+    fl90::pvOvfArm();
     if (lastDeferSlot) {
       CK(cudaEventSynchronize(lastDeferSlot->ev));
       confMs += ms(confStart, clock());
@@ -2593,12 +2685,14 @@ static int foldMain(int argc, char** argv) {
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     if (out != "/dev/null") {
+      const std::string* bestCt = (G == 1 && contactAsyncStarted && !contactFuture.get().text.empty()) ? &contactFuture.get().text : nullptr;
+      const std::vector<double>* bestMc = (G == 1 && contactAsyncStarted && !contactFuture.get().maxContact.empty()) ? &contactFuture.get().maxContact : nullptr;
       if (conf.pae.empty() && confPaePin)
         writeConfidencesRaw(out, order, t.n, dense, conf.plddt, confPaePin, confTmPin, bestContact, conf.ptm,
-                            conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+                            conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, bestCt, bestMc);
       else
         writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                         conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+                         conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, bestCt, bestMc);
     }
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {

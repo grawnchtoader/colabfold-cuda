@@ -46,7 +46,7 @@ __attribute__((noinline, optimize("O3"), target("avx512f")))
 inline void appendRowsAvx512(std::string& json, const float* values, int n, int i0, int i1) {
   static const Fields fields;
   const size_t base = json.size();
-  json.resize(base + (size_t)(i1 - i0) * ((size_t)n * 7 + 8));
+  json.resize(base + (size_t)(i1 - i0) * ((size_t)n * 7 + 8) + 16);
   char* out = json.data() + base;
   char* end = json.data() + json.size();
   const __m512d v100 = _mm512_set1_pd(100.0);
@@ -112,7 +112,8 @@ __attribute__((optimize("O3")))
 inline void appendRows(std::string& json, const float* values, int n, int i0, int i1) {
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
   static const bool useAvx512 = fastRenderOn() && __builtin_cpu_supports("avx512f");
-  if (useAvx512 && n >= 1100) { appendRowsAvx512(json, values, n, i0, i1); return; }
+  static const int avx512MinN = getenv("AF3_MJ_AVX512_MINN") ? atoi(getenv("AF3_MJ_AVX512_MINN")) : 16;
+  if (useAvx512 && n >= avx512MinN) { appendRowsAvx512(json, values, n, i0, i1); return; }
 #endif
   static const Fields fields;
   char buf[8192];

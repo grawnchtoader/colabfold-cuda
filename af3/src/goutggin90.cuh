@@ -94,6 +94,8 @@ struct ParamsGG {
   uint8_t* tkKvDst = nullptr;
   int tkTilesM = 0, tkRg4 = 0, tkG = 0;
   CUtensorMap mtkK;
+  uint8_t* lmKvDst = nullptr;
+  int lmRg4 = 0;
 };
 
 struct ParamsGGE : ParamsGG {
@@ -1144,6 +1146,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 }
                 asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
               }
+              if (p.lmKvDst && cf_kv8p) { fl90::lm64EmitK8(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, p.k8tT, tid & 127); barSync(1 + cw); }
             }
           }
         } else {
@@ -1260,6 +1263,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 }
                 asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
               }
+              if (p.lmKvDst && cf_kv8p) { fl90::lm64EmitV8T(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, p.k8tT, tid & 127); barSync(1 + cw); }
             }
           } else {
             const float vMult = p.vs;
@@ -1602,6 +1606,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             }
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
+          if (p.lmKvDst && cf_kv8p) { fl90::lm64EmitK8(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, p.k8tT, tid & 127); barSync(1 + cw); }
         }
         return;
       }
@@ -1745,6 +1750,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                             "r"(8 * tOut + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
+          if (p.lmKvDst) { fl90::lm64EmitBlk32K(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, blk == 2 ? 1 : 0, tid & 127); barSync(1 + cw); }
         }
       }
       // (claude / ChatGPT / gemini #411: PV8T column, keys in 0 8 1 9 2 10 .. order matching flash prmt 0x6240.
@@ -1782,6 +1788,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
+        if (p.lmKvDst && cf_kv8p) { fl90::lm64EmitV8T(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, p.k8tT, tid & 127); barSync(1 + cw); }
       } else if (!EDGE && blk == 2 && cf_v8t) {
         uint32_t vr[32];
         const uint32_t ysA = su(Ys);
@@ -1829,6 +1836,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
+        if (p.lmKvDst && cf_kv8p) { fl90::lm64EmitV8T(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, p.k8tT, tid & 127); barSync(1 + cw); }
       }
     };
 
@@ -1925,6 +1933,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 }
                 asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
               }
+              if (p.lmKvDst && cf_kv8p) { fl90::lm64EmitK8(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, p.k8tT, tid & 127); barSync(1 + cw); }
             }
             return;
           }
@@ -1963,6 +1972,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               }
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
+            if (p.lmKvDst && cf_kv8p) { fl90::lm64EmitV8T(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, p.k8tT, tid & 127); barSync(1 + cw); }
             return;
           }
           // Non-v8Direct in 8a2 (EDGE or !cf_v8t): fall through to half2 stTile128 store (untrimmed)
@@ -2201,6 +2211,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                               "r"(8 * tOut + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
+            if (p.lmKvDst) { fl90::lm64EmitBlk32K(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, blk == 2 ? 1 : 0, tid & 127); barSync(1 + cw); }
           }
         }
       };
@@ -2460,6 +2471,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
   fl90::V8T_BUF = nullptr;   // (PV8T: only this call's own V^T reaches the column flash)
+  fl90::LM64_KV_BUF = nullptr; fl90::LM64_KV_L = 0;
+  fl90::LM64_BLK32K_BUF = nullptr; fl90::LM64_BLK32K_L = 0;
   fl90::TRI_KEY_FUSED_IRREG = nullptr;
   fl90::TRI_KEY_FUSED_NIRREG = 0;
   fl90::Q_COMPACT = false;   // (#342: likewise its own dense Q)
@@ -2962,6 +2975,14 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
             p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf, { 512, 8 * RT, 4 }, { 2048, 16384 * RT },
                                 { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
             p.kv8p = true;
+            if (!useEdge && fl90::SPARSE_PASS && !fl90::TRI_KEY_PASS && fl90::spLm64Env() > 0 && fl90::spLm64Fuse8() &&
+                (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && n >= fl90::spMinNEnv() && T >= 4 && T <= 32) {
+              const int rg4Lm = n4 >> 2;
+              uint8_t* lmBuf = fl90::lm64Scratch(0, (size_t)4 * (size_t)rg4Lm * 24576u);
+              fl90::lm64PadZero(lmBuf, n);
+              p.lmKvDst = lmBuf; p.lmRg4 = rg4Lm;
+              fl90::LM64_KV_BUF = lmBuf; fl90::LM64_KV_L = n;
+            }
           } else {
             p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, { 64, (uint64_t)T * 128, (uint64_t)n }, { 64, (uint64_t)T * 8192 },
                                 { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
@@ -3001,6 +3022,14 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
           p.blk32kOn = true;
           p.blk32kOnly = fl90::blk32kOnlyEnv() && !fl90::PV_HACC_HOLD;
           fl90::BLK32K_BUF = buf; fl90::BLK32K_L = n; fl90::BLK32K_T = T; fl90::BLK32K_ONLY = p.blk32kOnly;
+          if (!useEdge && fl90::SPARSE_PASS && !fl90::TRI_KEY_PASS && fl90::spLm64Env() > 0 && fl90::spLm64Fuse16() &&
+              (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && n >= fl90::spMinNEnv() && T >= 4 && T <= 32) {
+            const int n8b = (n + 7) & ~7;
+            uint8_t* lmBuf = fl90::lm64Scratch(0, (size_t)n8b * 32768u);
+            fl90::lm64Blk32kPadZero(lmBuf, n);
+            p.lmKvDst = lmBuf; p.lmRg4 = T;
+            fl90::LM64_BLK32K_BUF = lmBuf; fl90::LM64_BLK32K_L = n;
+          }
           if (cq && p.blk32kOnly) {
             if (ggFold && fl90::q16PackedOn(n)) {
               p.mo = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },
