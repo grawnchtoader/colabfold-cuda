@@ -1380,7 +1380,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           return;
         }
         F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
-        const bool skipGtTin8 = outgoing && gout90::FUSE_TIN8.done &&
+        const bool skipGtTin8 = outgoing && gout90::FUSE_TIN8.done && !gout90::FUSE_TIN8.is16 &&
                                 gout90::FUSE_TIN8.L == n && gout90::FUSE_TIN8.Lp == np8 &&
                                 !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
         F8* inA8 = skipGtTin8 ? reinterpret_cast<F8*>(gout90::FUSE_TIN8.a8) : a8;
@@ -1522,8 +1522,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       if (C == 128 && PAIR16 && bf16Tensor() && into(pair) == pair && hopperKernels() && n >= h90TriMin()) {
         __nv_bfloat16* a16 = scratch<__nv_bfloat16>("tri.abf16", cs8 * C);
         __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
-        const bool skipTin = !outgoing && tout90::FUSE_TIN16.done && tout90::FUSE_TIN16.a16 == a16 && tout90::FUSE_TIN16.b16 == b16;
+        const bool skipGtTin16 = outgoing && gout90::FUSE_TIN8.done && gout90::FUSE_TIN8.is16 &&
+                                 gout90::FUSE_TIN8.L == n && gout90::FUSE_TIN8.Lp == np8 &&
+                                 gout90::FUSE_TIN8.a16 && gout90::FUSE_TIN8.b16 &&
+                                 !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+        __nv_bfloat16* inA16 = skipGtTin16 ? gout90::FUSE_TIN8.a16 : a16;
+        __nv_bfloat16* inB16 = skipGtTin16 ? gout90::FUSE_TIN8.b16 : b16;
+        if (outgoing) gout90::FUSE_TIN8 = {};
+        const bool skipTin = (!outgoing && tout90::FUSE_TIN16.done &&
+                              tout90::FUSE_TIN16.a16 == a16 && tout90::FUSE_TIN16.b16 == b16) || skipGtTin16;
         if (!outgoing) tout90::FUSE_TIN16 = {};
+        if (skipGtTin16 && tin90::LNH.want) tin90::lnhStandalone();
         // (AF3_TRI_HALF, default on: tin90 writes a and b as f16 and the contraction multiplies f16 x f16 into f32 - 11-bit operands
         // where bf16 had 8, and none of tin's f16 -> bf16 packs. Asked only where the contraction's ring will read them and no
         // fused toutg+tin writes the next pair of planes in bf16; what the contraction is told is what tin says it WROTE.)
@@ -1531,15 +1540,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         const bool wantHalf = halfEnv && !skipTin && !tout90::FUSE_TIN16.want && tc16::halfOk(np8, np8);
         bool wroteHalf = false;
         if (skipTin || tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                    Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing, wantHalf, &wroteHalf)) {
+                                    Wh(pre + ".projection"), Wh(pre + ".gate"), inA16, inB16, n, np8, !outgoing, wantHalf, &wroteHalf)) {
           const bool fuseTin = outgoing && tout90::canFuseTin16(n, np8);
           // (AF3_TRI_INPLACE, default on: the product over the contraction's first operand - a for outgoing, b for incoming -
           // which it reads a row block at a time before storing that block; neither plane is read again on this route. Saves
           // the 74 -> 55 MB L2 cycle at 261 16-bit (Fable). Never with the fused toutg+tin, which writes the NEXT planes while
           // reading this product; tc16::inPlaceOk is the contraction's own test that its ring kernel will run.)
           static const bool inplEnv = !(getenv("AF3_TRI_INPLACE") && !atoi(getenv("AF3_TRI_INPLACE")));
-          const bool inpl = inplEnv && !fuseTin && tc16::inPlaceOk(np8, np8);
-          __nv_bfloat16* pb16 = inpl ? (outgoing ? a16 : b16) : scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
+          const bool inpl = inplEnv && !fuseTin && !skipGtTin16 && tc16::inPlaceOk(np8, np8);
+          __nv_bfloat16* pb16 = inpl ? (outgoing ? inA16 : inB16) : scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
           // (16a2 pb8, AF3_TRI16_PB8: 0=off, 1=default Incoming+Outgoing L=384..624 (3*BN), 2=Incoming only L=384..624)
           static const int pb8Cfg = getenv("AF3_TRI16_PB8") ? atoi(getenv("AF3_TRI16_PB8")) : 1;
@@ -1599,8 +1608,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               if (st16.pass0Ran[pb8Slot]) pb8Step = 2;
             }
           }
-          const __nv_bfloat16* cA16 = (outgoing && !fuseTin) ? a16 : b16;
-          const __nv_bfloat16* cB16 = (outgoing && !fuseTin) ? b16 : a16;
+          const __nv_bfloat16* cA16 = (outgoing && !fuseTin) ? inA16 : inB16;
+          const __nv_bfloat16* cB16 = (outgoing && !fuseTin) ? inB16 : inA16;
           if (!outgoing) tin90::stLateIs(6);
           if (pb8Step == 2) {
             if (!ctr4s::contractPb8(np8, n, cs8, C, alpha, cA16, cB16, reinterpret_cast<uint8_t*>(pb16),
@@ -3138,6 +3147,59 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
               ft.i8A = tci8::scaleA(gtTinNextSlot);
               ft.i8B = tci8::scaleB(gtTinNextSlot);
             }
+            if (armLnh) armLnh(ft);
+            gout90::FUSE_TIN8 = ft;
+          }
+        }
+      } else if (!fp8TriHopper() && gout90::gtTin16EnvOn(n) &&
+                 (gout90::FUSE_GIN.done || gout90::ROWCOL.have) && !nextOutPre.empty() &&
+                 gout90::FUSE_TRANS.want && gout90::canFuseTin16(n) &&
+                 !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
+                 hopperKernels() && PAIR16 && bf16Tensor() && C == 128 &&
+                 !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16"))) &&
+                 !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3"))) &&
+                 !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD"))) &&
+                 !(getenv("AF3_TIN_N64PP") && !atoi(getenv("AF3_TIN_N64PP"))) &&
+                 !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK"))) &&
+                 (!getenv("AF3_TIN_HACC") || atoi(getenv("AF3_TIN_HACC")) >= 2) &&
+                 !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+                 !TIGHT_STACK && !shortPair((size_t)n * n, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS &&
+                 lenW(nextOutPre + ".projection") == (size_t)2 * C * C) {
+        const int np8 = trianglePlaneSize(n, C);
+        if ((np8 % 16) == 0 && (n + 63) / 64 == (np8 + 63) / 64) {
+          const int covWas = COV_BLOCK; if (covWas >= 0) COV_BLOCK = covWas + 1;
+          const half* win16 = tin90::packed4iFolded64<true>(
+              Wh(nextOutPre + ".projection"), Wh(nextOutPre + ".gate"),
+              W(nextOutPre + ".leftNormInputScale"), W(nextOutPre + ".leftNormInputOffset"));
+          COV_BLOCK = covWas;
+          const size_t cs8 = (size_t)np8 * np8;
+          if (win16 && lever("gt.tin16", 2 * cs8 * C * 2, {"gt.a16", "gt.b16"})) {
+            __nv_bfloat16* gtA16 = scratch<__nv_bfloat16>("gt.a16", cs8 * C);
+            __nv_bfloat16* gtB16 = scratch<__nv_bfloat16>("gt.b16", cs8 * C);
+            static LF_TLS std::map<std::pair<const void*, const void*>, std::tuple<uint64_t, int, int>> zeroedGt16;
+            static LF_TLS const bool hookGt16 = (FORGET_HOOKS.push_back([] { zeroedGt16.clear(); }), true);
+            (void)hookGt16;
+            const auto gtKey = std::make_pair((const void*)gtA16, (const void*)gtB16);
+            const auto gtShape = std::make_tuple((uint64_t)SCRATCH_RELEASES, n, np8);
+            if (n < np8) {
+              auto zit = zeroedGt16.find(gtKey);
+              if (zit == zeroedGt16.end() || zit->second != gtShape) {
+                CK(cudaMemsetAsync(gtA16, 0, cs8 * C * 2, STREAM));
+                CK(cudaMemsetAsync(gtB16, 0, cs8 * C * 2, STREAM));
+                zeroedGt16[gtKey] = gtShape;
+              }
+            } else {
+              zeroedGt16.erase(gtKey);
+            }
+            gout90::FuseTin8 ft{};
+            ft.want = true;
+            ft.is16 = true;
+            ft.mask = MASK_ALL_ONES ? nullptr : mask;
+            ft.win16 = win16;
+            ft.a16 = gtA16;
+            ft.b16 = gtB16;
+            ft.L = n;
+            ft.Lp = np8;
             if (armLnh) armLnh(ft);
             gout90::FUSE_TIN8 = ft;
           }
