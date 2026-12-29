@@ -2376,7 +2376,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           wp8.mKv8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<uint8_t*>(kvAtomAll),
                                 {256, (uint64_t)wgPlan.rows, (uint64_t)NS},
                                 {256, (uint64_t)q1 * 256}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
-          const bool usePl8 = atomPl8Env() && hopperKernels();
+          const bool usePl8 = atomPl8Env() && hopperKernels() && heads == 4 && sh.subsets <= 1024;
           wp8.qg8 = reinterpret_cast<const uint8_t*>(qg);
           wp8.plH = plH;
           wp8.pl8 = usePl8 ? (reinterpret_cast<const uint8_t*>(bc.pairLogits) + 3 * fullPer +
@@ -3162,7 +3162,8 @@ __global__ void packAtomPairLogitsMMAK_E8(const float* __restrict__ pl, const fl
   };
   auto cl = [](float v) {
     const float x = v * LOG2E;
-    return isfinite(x) ? fmaxf(-30000.f, fminf(30000.f, x)) : -30000.f;
+    if (isnan(x)) return x;
+    return fmaxf(-30000.f, fminf(30000.f, x));
   };
   float2 v0[16], v1[16];
   float mx0 = -30000.f, mx1 = -30000.f;
@@ -3196,8 +3197,13 @@ __global__ void packAtomPairLogitsMMAK_E8(const float* __restrict__ pl, const fl
 inline __attribute__((noinline)) bool packAtomPairLogitsE8(
     const float* pl, const float* qMask, const float* kMask, uint8_t* outBytes,
     int subsets, int heads, bool keyMasked) {
-  if (!atomPl8Env() || !hopperKernels()) return false;
-  static const float pl8Shift = getenv("AF3_ATOM_PL8_SHIFT") ? (float)atof(getenv("AF3_ATOM_PL8_SHIFT")) : 2.0f;
+  if (!atomPl8Env() || !hopperKernels() || heads != 4 || subsets > 1024) return false;
+  static const float pl8Shift = [] {
+    const char* env = getenv("AF3_ATOM_PL8_SHIFT");
+    if (!env || !*env) return 2.0f;
+    const float v = (float)atof(env);
+    return isfinite(v) ? fmaxf(0.f, fminf(448.f, v)) : 2.0f;
+  }();
   packAtomPairLogitsMMAK_E8<<<blocks((size_t)subsets * heads * 64), 256, 0, STREAM>>>(
     pl, qMask, kMask, reinterpret_cast<uint2*>(outBytes), subsets, heads, keyMasked, pl8Shift);
   return true;
